@@ -13,7 +13,7 @@ import core.management
 mcp = FastMCP('Aspose.Cells Cloud MCP Server')
 
 # Single source of truth for the server version (used by /version and tests).
-__version__ = "26.9"
+__version__ = "26.10"
 
 def _mask_secret(value: str | None) -> str:
     """Return a masked view of a credential for safe logging (never log the raw value)."""
@@ -29,9 +29,58 @@ def _setup_logging():
     logging.basicConfig(level=getattr(logging, level, logging.INFO), format='%(asctime)s - %(levelname)s - %(message)s')
     return logging.getLogger('mcp')
 
+
+# ---------------------------------------------------------------------------
+# CORS
+# ---------------------------------------------------------------------------
+
+def _cors_origins() -> list[str]:
+    """
+    Comma-separated list from MCP_CORS_ORIGINS, e.g.
+        MCP_CORS_ORIGINS=https://products.aspose.cloud,http://localhost:8000
+    Never use ["*"]: this endpoint is anonymous, and a wildcard lets any
+    website on the internet spend your Aspose Cloud quota from a visitor's
+    browser.
+    """
+    raw = (os.getenv('MCP_CORS_ORIGINS') or '').strip()
+    if raw:
+        return [o.strip() for o in raw.split(',') if o.strip()]
+    return [
+        'https://products.aspose.cloud',
+        'http://localhost:8000',
+        'http://127.0.0.1:8000',
+    ]
+
+
+def _normalize_path(p: str) -> str:
+    """Starlette requires routed paths to start with '/'."""
+    p = (p or '/mcp').strip()
+    if not p.startswith('/'):
+        p = '/' + p
+    return p
+
+
+def _wrap_cors(app):
+    """Wrap an ASGI app with the shared CORS policy."""
+    from starlette.middleware.cors import CORSMiddleware
+    return CORSMiddleware(
+        app,
+        allow_origins=_cors_origins(),
+        allow_methods=['POST', 'GET', 'DELETE', 'OPTIONS'],
+        allow_headers=[
+            'content-type', 'accept',
+            'mcp-session-id', 'mcp-protocol-version',
+            'authorization',
+        ],
+        expose_headers=['mcp-session-id'],
+        allow_credentials=False,
+        max_age=86400,
+    )
+
+
 def register_tools() -> None:
 
-    @mcp.tool(description=  "### Get Supported File Load/Import Formats\n"
+    @mcp.tool(description="### Get Supported File Load/Import Formats\n"
         "Use this tool to query the list of all source file formats that Aspose.Cells can read (load).\n"
         "Call this tool when a user wants to upload or process a **non-standard Excel file** (e.g., .csv, .json, .xml, .ods, .txt) and you need to verify if the system can parse it.\n\n"
         "### Returns:\n"
@@ -49,7 +98,7 @@ def register_tools() -> None:
         """
         return core.formats.list_supported_load_formats()
 
-    @mcp.tool(description= "### Get Supported File Save/Export Formats\n"
+    @mcp.tool(description="### Get Supported File Save/Export Formats\n"
         "Use this tool to query the list of all file formats supported by Aspose.Cells for conversion.\n"
         "Call this tool when a user asks to convert an Excel file to another format (e.g., 'convert to PDF', 'save as image', 'export to JSON') and you need to verify the correct file extension or availability.\n\n"
         "### Returns:\n"
@@ -143,6 +192,7 @@ def register_tools() -> None:
         FitAllRowsOnOnePage is rejected: no Aspose.Cells save-options model supports it.
         """
         return core.convert.save_spreadsheet_as_with_scaling_mode(file_uuid, target_format, scaling_mode)
+
     @mcp.tool(description="This tool saves spreadsheet data in a specified format and applies custom save options. It allows users to precisely control the behavior of the output file through a JSON object, such as setting passwords, optimizing output, or adjusting rendering properties.")
     def save_spreadsheet_as_with_save_options_json_data( file_uuid :str, target_format:str,save_options_json_data :str):
         """
@@ -156,6 +206,7 @@ def register_tools() -> None:
         - The file_uuid of the converted file.
          """
         return core.convert.save_spreadsheet_as_with_save_options_json_data(file_uuid,target_format,save_options_json_data)
+
     @mcp.tool(description="Convert Spreadsheet content (provided as a Base64 string) to a specified format such as PDF, CSV, HTML, or XPS.")
     def convert_spreadsheet(spreadsheet_b64string: str, format:str):
         """
@@ -507,7 +558,6 @@ def register_tools() -> None:
         """
         return core.edit.add_text_after_text(file_uuid,worksheet,_range, text,select_text)
 
-
     @mcp.tool(name="convert_number_to_text",description="Converts numeric values (integers, decimals, percentages, currencies, dates, times) to text strings within a specified range of a worksheet in an Excel file using Aspose.Cells Cloud API. Preserves formatting and converts to user-readable text representation. Returns True if the operation succeeds." )
     def convert_number_to_text(file_uuid: str,worksheet:str = None ,_range:str = None)->bool:
         """
@@ -533,6 +583,7 @@ def register_tools() -> None:
         """
         return core.edit.convert_line_break_to_text(file_uuid,worksheet,_range,target_text)
 
+
 def run_server(transport: str | None=None, host: str='0.0.0.0', port: int=8080, path: str='/mcp',
                client_id: str | None=None, client_secret: str | None=None) -> None:
     logger = _setup_logging()
@@ -548,18 +599,29 @@ def run_server(transport: str | None=None, host: str='0.0.0.0', port: int=8080, 
 
     host_env = (os.getenv('MCP_HOST') or os.getenv('HOST') or host)
     port_env = int(os.getenv('MCP_PORT') or os.getenv('PORT') or port)
-    path_http_env = (os.getenv('MCP_PATH') or path)
-    path_sse_env = (os.getenv('MCP_SSE_PATH') or '/sse')
+    path_http_env = _normalize_path(os.getenv('MCP_PATH') or path)
+    path_sse_env = _normalize_path(os.getenv('MCP_SSE_PATH') or '/sse')
     logger.info('Starting Aspose.Cells Cloud MCP Server (FastMCP)...')
     logger.info('Transport: %s', tr)
-    if tr in {'streamable-http', 'sse'}:
+    if tr == 'streamable-http':
+        import uvicorn
         # Anonymous access only: the former MCP_AUTH_TOKEN bearer-authentication
         # feature was removed, so every HTTP request (including /health, /version
         # and the MCP endpoints) is served without credentials.
-        path_for_tr = path_sse_env if tr == 'sse' else path_http_env
+        app = mcp.http_app(path=path_http_env)
+        app = _wrap_cors(app)
         logger.info('Listening on http://%s:%s%s (%s). No authentication configured — '
-                    'endpoints are open (anonymous access).', host_env, port_env, path_for_tr, tr)
-        mcp.run(transport=tr, host=host_env, port=port_env, path=path_for_tr)
+                    'endpoints are open (anonymous access).', host_env, port_env, path_http_env, tr)
+        logger.info('CORS allowed origins: %s', _cors_origins())
+        uvicorn.run(app, host=host_env, port=port_env)
+    elif tr == 'sse':
+        import uvicorn
+        app = mcp.http_app(path=path_sse_env, transport='sse')
+        app = _wrap_cors(app)
+        logger.info('Listening on http://%s:%s%s (%s). No authentication configured — '
+                    'endpoints are open (anonymous access).', host_env, port_env, path_sse_env, tr)
+        logger.info('CORS allowed origins: %s', _cors_origins())
+        uvicorn.run(app, host=host_env, port=port_env)
     else:
         mcp.run(transport='stdio')
 
