@@ -2,13 +2,13 @@
 #
 # Build:
 #   docker build -f Dockerfile.Linux -t aspose-cells-cloud-mcp .
-#   docker build -f Dockerfile.Linux --build-arg PIP_INDEX_URL=https://pypi.org/simple -t aspose-cells-cloud-mcp .
+#   docker build -f Dockerfile.Linux --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple -t aspose-cells-cloud-mcp .
 #
 # Run (credentials are required; the server cannot reach Aspose Cloud without them):
 #   docker run -d --name cells-mcp -p 8080:8080 \
 #     -e ASPOSE_CLOUD_CLIENT_ID=xxxxxx -e ASPOSE_CLOUD_CLIENT_SECRET=yyyyyy \
 #     -v cells-mcp-state:/state aspose-cells-cloud-mcp
-#   # MCP endpoint http://localhost:8080/mcp, health check at /health
+#   # MCP endpoint http://localhost:8080/mcp, health check at /cells/mcp/health
 #
 # See docs/environment-variables.md for the full variable reference.
 
@@ -24,16 +24,16 @@ WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
 ENV PIP_NO_CACHE_DIR=1
-# Index used to fetch the runtime dependencies. Defaults to the TUNA mirror;
-# override with --build-arg when PyPI (or that mirror) is unreachable from your
-# builder. Only the *builder* needs this — it is not used at run time.
-ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
-ENV PIP_INDEX_URL=${PIP_INDEX_URL}
+# Index used to fetch the runtime dependencies. Defaults to PyPI; override with
+# --build-arg when PyPI is unreachable from your builder, e.g. a regional mirror.
+# This is a build argument only — it is not baked into the runtime image.
+ARG PIP_INDEX_URL=https://pypi.org/simple
 
 # Runtime configuration. The server needs Aspose Cloud credentials; provide them
 # at run time with:
 #   -e ASPOSE_CLOUD_CLIENT_ID=... -e ASPOSE_CLOUD_CLIENT_SECRET=...
-#   -e ASPOSE_CLOUD_API_URL=https://api.aspose.cloud/v4.0 (optional override)
+#   -e ASPOSE_CLOUD_API_URL=https://api.aspose.cloud (optional base override;
+#      the SDK appends /v4.0 itself, so do not include it here)
 # This image listens for MCP clients over streamable-http on port 8080 by
 # default. Set MCP_TRANSPORT=stdio/sse to switch transport.
 ENV MCP_TRANSPORT=streamable-http

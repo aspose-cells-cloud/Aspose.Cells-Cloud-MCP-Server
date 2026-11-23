@@ -1,4 +1,28 @@
-"""SQLite-backed file-handle registry for Aspose Cloud Storage files.
+"""
+<copyright company="Aspose" file="core/storage.py">
+  Copyright (c) 2026 Aspose.Cells Cloud
+</copyright>
+<summary>
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
+
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
+
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
+</summary>
+
+SQLite-backed file-handle registry for Aspose Cloud Storage files.
 
 A file's **uuid is its unique id** — the value handed to MCP callers and passed
 back on later calls. Different users may upload files with the same real name;
@@ -44,6 +68,7 @@ The registry is internal: no MCP tools are exposed here. Callers use
 
 import os
 import sqlite3
+import threading
 import time
 import uuid as _uuid
 from pathlib import Path
@@ -86,7 +111,8 @@ CREATE TABLE IF NOT EXISTS file_handles (
     status        TEXT NOT NULL DEFAULT 'ready',  -- 'allocated' | 'ready'
     created_at    INTEGER NOT NULL,
     last_used_at  INTEGER NOT NULL,
-    expires_at    INTEGER
+    expires_at    INTEGER,
+    size_bytes    INTEGER
 );
 """
 
@@ -111,6 +137,7 @@ def init(db_path=None) -> Path:
         conn.executescript(_SCHEMA)
         _migrate_legacy(conn)       # pre-uuid (token/folder/name) schema, if present
         _migrate_name_column(conn)  # uuid schema without the object `name` column
+        _migrate_size_column(conn)  # uuid schema without the size_bytes column
         conn.executescript(_INDEXES)
     return path
 
@@ -166,6 +193,19 @@ def _migrate_name_column(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_size_column(conn: sqlite3.Connection) -> None:
+    """Add ``size_bytes`` to databases created before cost accounting existed.
+
+    Uploads record their decoded size; conversions may leave it NULL because
+    the cloud output size is not known without an extra round trip. The value
+    only feeds diagnostics/quotas, never path resolution.
+    """
+    columns = [row[1] for row in conn.execute("PRAGMA table_info(file_handles)")]
+    if "size_bytes" in columns:
+        return
+    conn.execute("ALTER TABLE file_handles ADD COLUMN size_bytes INTEGER")
+
+
 def _connect() -> sqlite3.Connection:
     if _DB_PATH is None:
         init()  # lazy first-use: create the default DB so callers need no setup
@@ -201,7 +241,43 @@ def _handle(row) -> dict:
     handle = dict(row)
     handle["folder"] = handle["uuid"]          # derived, never stored
     handle["name"] = row["name"] or INNER_FILE_NAME  # stored cloud object name
+    handle.setdefault("size_bytes", None)
     return handle
+
+
+def _decode_signed(value) -> dict | None:
+    """Decode a signed handle id, or return ``None`` for a bare uuid.
+
+    Three dot-separated parts is the signed-handle format; a bare uuid contains
+    no dots, so the two cannot be confused. Imported lazily to keep this module
+    importable without the signing configuration.
+    """
+    if not isinstance(value, str) or value.count(".") != 2:
+        return None
+    from core import handles
+    return handles.decode(value)
+
+
+def _uuid_of(value) -> str:
+    """The registry uuid carried by a bare uuid or a signed handle."""
+    signed = _decode_signed(value)
+    return signed["uuid"] if signed is not None else value
+
+
+def public_id(handle_or_uuid) -> str:
+    """The id to hand back to callers: signed when enabled, else the bare uuid.
+
+    Accepts a resolved handle dict (preferred, so no database read is needed) or
+    a bare uuid. When signing is disabled this is the identity function, which
+    keeps every existing caller and test working.
+    """
+    from core import handles
+    if not handles.enabled():
+        return handle_or_uuid["uuid"] if isinstance(handle_or_uuid, dict) else handle_or_uuid
+    handle = handle_or_uuid if isinstance(handle_or_uuid, dict) else get(handle_or_uuid)
+    if handle is None:
+        raise ValueError(f"Unknown file uuid: {handle_or_uuid}")
+    return handles.encode(handle)
 
 
 def object_name(file_name: str | None) -> str:
@@ -230,37 +306,75 @@ def object_name(file_name: str | None) -> str:
 # best-effort concern; this only keeps the registry bounded.
 _GC_INTERVAL_SECONDS = 60.0
 _last_gc_monotonic = 0.0
+_GC_LOCK = threading.Lock()
+
+# Optional callback invoked for each expired handle before its row is deleted.
+# core.files installs one that deletes the cloud object too, so opportunistic
+# registry GC no longer leaves paid-for files orphaned in cloud storage. The
+# callback is best-effort: a failure must not keep the row forever.
+_EXPIRED_HANDLER = None
+
+
+def set_expired_handler(handler) -> None:
+    """Install (or clear with ``None``) the cloud-cleanup callback for GC."""
+    global _EXPIRED_HANDLER
+    _EXPIRED_HANDLER = handler
 
 
 def _maybe_purge_expired() -> None:
-    """Purge expired handles at most once per ``_GC_INTERVAL_SECONDS`` (best effort)."""
+    """Purge expired handles at most once per ``_GC_INTERVAL_SECONDS`` (best effort).
+
+    Deleting the local rows is a cheap SQL statement and stays synchronous;
+    the optional cloud cleanup is dispatched to a daemon thread so a slow (or
+    retrying) ``delete_file`` call can never delay a file registration. A
+    process that exits before that thread finishes merely leaves the cloud
+    objects for the next GC, which is the same best-effort contract as before.
+    """
     global _last_gc_monotonic
     now_mono = time.monotonic()
-    if now_mono - _last_gc_monotonic < _GC_INTERVAL_SECONDS:
-        return
-    _last_gc_monotonic = now_mono
+    with _GC_LOCK:
+        if now_mono - _last_gc_monotonic < _GC_INTERVAL_SECONDS:
+            return
+        _last_gc_monotonic = now_mono
     try:
-        purge_expired()
+        handles = _delete_expired_rows(_now())
     except Exception:
-        pass  # GC is best-effort; never fail a file registration because of it
+        return  # GC is best-effort; never fail a file registration because of it
+    handler = _EXPIRED_HANDLER
+    if handles and handler is not None:
+        threading.Thread(
+            target=_cleanup_handles,
+            args=(handler, handles),
+            name="mcp-registry-gc",
+            daemon=True,
+        ).start()
+
+
+def _cleanup_handles(handler, handles: list[dict]) -> None:
+    """Run the captured cloud-cleanup callback off the request thread."""
+    for handle in handles:
+        try:
+            handler(handle)
+        except Exception:
+            pass  # best effort: the local rows are already gone
 
 
 def _insert(uuid: str, original_name, name: str, source: str, status: str,
-            ttl_seconds: int | None, now: int) -> None:
+            ttl_seconds: int | None, now: int, size_bytes: int | None = None) -> None:
     _maybe_purge_expired()
     expires = _expires_at(ttl_seconds, now)
     with _connect() as conn:
         conn.execute(
             "INSERT INTO file_handles "
-            "(uuid, original_name, name, source, status, created_at, last_used_at, expires_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (uuid, original_name, name, source, status, now, now, expires),
+            "(uuid, original_name, name, source, status, created_at, last_used_at, expires_at, size_bytes) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (uuid, original_name, name, source, status, now, now, expires, size_bytes),
         )
 
 
 def create(original_name: str | None = None, source: str = "uploaded",
            ttl_seconds: int | None = None, uuid: str | None = None,
-           name: str | None = None) -> str:
+           name: str | None = None, size_bytes: int | None = None) -> str:
     """Register a new upload and return its file uuid.
 
     ``name`` is the cloud object name the file is (or will be) stored under in
@@ -268,15 +382,17 @@ def create(original_name: str | None = None, source: str = "uploaded",
     ``original_name`` — i.e. an upload named ``report.xlsx`` is stored at
     ``<uuid>/report.xlsx``, an unnamed one at ``<uuid>/File``. The row is created
     ``ready``; the caller then writes the bytes to :func:`upload_folder`'s
-    location. ``uuid`` is only overridable for tests.
+    location. ``uuid`` is only overridable for tests. ``size_bytes`` is the
+    decoded payload size, recorded for diagnostics and byte quotas.
     """
     name = name or object_name(original_name)
     uuid = uuid or _uuid.uuid4().hex
-    _insert(uuid, original_name, name, source, _STATUS_READY, ttl_seconds, _now())
+    _insert(uuid, original_name, name, source, _STATUS_READY, ttl_seconds, _now(), size_bytes)
     return uuid
 
 
-def allocate(original_name: str | None = None, source: str = "converted", name: str | None = None, ttl_seconds: int | None = None) -> str:
+def allocate(original_name: str | None = None, source: str = "converted", name: str | None = None,
+             ttl_seconds: int | None = None, size_bytes: int | None = None) -> str:
     """Reserve a file uuid for an output file that does not exist in cloud yet.
 
     ``name`` is the cloud object name the output will be stored under; when it is
@@ -292,7 +408,7 @@ def allocate(original_name: str | None = None, source: str = "converted", name: 
     # `name` is NOT NULL in the schema, so it must never be inserted as NULL:
     # object_name() supplies the default for callers that pass neither.
     _insert(uuid, original_name, name or object_name(original_name), source,
-            _STATUS_ALLOCATED, ttl_seconds, _now())
+            _STATUS_ALLOCATED, ttl_seconds, _now(), size_bytes)
     return uuid
 
 
@@ -313,36 +429,87 @@ def abort(uuid: str) -> None:
         conn.execute("DELETE FROM file_handles WHERE uuid = ?", (uuid,))
 
 
-def _touch(conn: sqlite3.Connection, uuid: str, now: int) -> None:
-    conn.execute(
-        "UPDATE file_handles SET last_used_at = ? WHERE uuid = ?", (now, uuid)
-    )
+def resolve(file_id: str) -> dict:
+    """Return the handle dict for a usable file id, else raise ``ValueError``.
 
+    ``file_id`` may be a bare registry uuid or a signed handle (see
+    :mod:`core.handles`). A signed handle that has no row on this replica is
+    still valid: the signature proves the uuid/name/expiry, so a deployment can
+    run without a shared registry. When the row does exist, the registry remains
+    authoritative (status, expiry, refreshed ``last_used_at``).
 
-def resolve(uuid: str) -> dict:
-    """Return the handle dict for a usable file uuid, else raise ``ValueError``.
+    Raises with a clear message when the id is unknown, not yet committed
+    (``allocated``), expired or tampered with. The returned dict carries the
+    derived ``folder``/``name`` cloud-location fields.
 
-    Raises with a clear message when the uuid is unknown, not yet committed
-    (``allocated``) or expired, and refreshes ``last_used_at`` on success. The
-    returned dict carries the derived ``folder``/``name`` cloud-location fields.
+    Validity and the touch are one atomic ``UPDATE``: a separate
+    ``SELECT``-then-``UPDATE`` could lose the row to a concurrent
+    :func:`purge_expired` (GC runs from another request thread), turning the
+    re-read into ``None`` and raising a confusing ``TypeError`` instead of the
+    documented ``ValueError``.
     """
+    signed = _decode_signed(file_id)
+    uuid = signed["uuid"] if signed is not None else file_id
     now = _now()
     with _connect() as conn:
+        cur = conn.execute(
+            "UPDATE file_handles SET last_used_at = ? "
+            "WHERE uuid = ? AND status = ? AND (expires_at IS NULL OR expires_at > ?)",
+            (now, uuid, _STATUS_READY, now),
+        )
+        if cur.rowcount == 0:
+            # Re-read only to explain *why* nothing matched; do not touch again.
+            row = conn.execute(
+                "SELECT * FROM file_handles WHERE uuid = ?", (uuid,)
+            ).fetchone()
+            if row is None:
+                if signed is not None:
+                    if signed["expires_at"] is not None and signed["expires_at"] <= now:
+                        raise ValueError(f"Unknown or expired file id: {file_id}")
+                    # Stateless replica: the signature vouches for this handle.
+                    return signed
+                raise ValueError(f"Unknown or expired file uuid: {uuid}")
+            if row["expires_at"] is not None and row["expires_at"] <= now:
+                raise ValueError(f"Unknown or expired file id: {file_id}")
+            raise ValueError(f"File id {file_id} is not ready yet.")
+        # The row was matched and touched in the same statement, so it cannot
+        # have been purged in between; re-read for the refreshed last_used_at.
         row = conn.execute(
             "SELECT * FROM file_handles WHERE uuid = ?", (uuid,)
         ).fetchone()
-        if row is None:
-            raise ValueError(f"Unknown or expired file uuid: {uuid}")
-        if row["status"] != _STATUS_READY:
-            raise ValueError(f"File uuid {uuid} is not ready yet.")
-        if row["expires_at"] is not None and row["expires_at"] <= now:
-            raise ValueError(f"Unknown or expired file uuid: {uuid}")
-        _touch(conn, uuid, now)
-        # Re-read so the returned handle reflects the refreshed last_used_at.
-        row = conn.execute(
-            "SELECT * FROM file_handles WHERE uuid = ?", (uuid,)
-        ).fetchone()
+        if row is None:  # pragma: no cover - defensive; row was just updated
+            raise ValueError(f"Unknown or expired file id: {file_id}")
         return _handle(row)
+
+
+def get(file_id: str) -> dict | None:
+    """Return a handle without validating or touching it (``None`` if unknown).
+
+    Used by file-management tools that must be able to report or delete an
+    expired row; :func:`resolve` remains the gate for using a file. A signed
+    handle with no local row is returned from its payload, so delete/info work
+    on any replica. Raises ``ValueError`` for a tampered signed handle.
+    """
+    signed = _decode_signed(file_id)
+    uuid = signed["uuid"] if signed is not None else file_id
+    with _connect() as conn:
+        row = conn.execute("SELECT * FROM file_handles WHERE uuid = ?", (uuid,)).fetchone()
+    if row is not None:
+        return _handle(row)
+    return signed
+
+
+def set_size(file_id: str, size_bytes: int | None) -> None:
+    """Record the decoded byte size of a stored file (best effort)."""
+    if size_bytes is None or size_bytes < 0:
+        return
+    try:
+        uuid = _uuid_of(file_id)
+    except ValueError:
+        return  # never let a malformed id fail a successful download
+    with _connect() as conn:
+        conn.execute("UPDATE file_handles SET size_bytes = ? WHERE uuid = ?",
+                     (int(size_bytes), uuid))
 
 
 def upload_folder(uuid: str) -> str:
@@ -371,31 +538,68 @@ def path_for(uuid: str, name: str | None = None) -> str:
     return f"{uuid}/{name or INNER_FILE_NAME}"
 
 
-def remove(uuid: str) -> dict | None:
+def remove(file_id: str) -> dict | None:
     """Delete the handle row and return it (so the caller can also delete the
-    cloud file). Returns ``None`` when the uuid was unknown."""
+    cloud file). Returns ``None`` when the uuid was unknown.
+
+    A signed handle whose row lives on another replica returns its payload, so
+    the caller can still delete the cloud object.
+    """
+    signed = _decode_signed(file_id)
+    uuid = signed["uuid"] if signed is not None else file_id
     with _connect() as conn:
         row = conn.execute(
             "SELECT * FROM file_handles WHERE uuid = ?", (uuid,)
         ).fetchone()
         conn.execute("DELETE FROM file_handles WHERE uuid = ?", (uuid,))
-    return _handle(row) if row is not None else None
+    if row is not None:
+        return _handle(row)
+    return signed
 
 
-def purge_expired(now: int | None = None) -> list[dict]:
-    """Delete expired handles and return them (for best-effort cloud cleanup)."""
+def find_expired(now: int | None = None) -> list[dict]:
+    """Expired handles without deleting them (dry-run support for cleanup)."""
     now = now or _now()
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM file_handles WHERE expires_at IS NOT NULL AND expires_at <= ? "
+            "ORDER BY created_at",
+            (now,),
+        ).fetchall()
+    return [_handle(r) for r in rows]
+
+
+def _delete_expired_rows(now: int) -> list[dict]:
+    """Atomically remove and return expired handle rows (no cloud calls)."""
     with _connect() as conn:
         rows = conn.execute(
             "SELECT * FROM file_handles WHERE expires_at IS NOT NULL AND expires_at <= ?",
             (now,),
         ).fetchall()
+        handles = [_handle(r) for r in rows]
         if rows:
             conn.execute(
                 "DELETE FROM file_handles WHERE expires_at IS NOT NULL AND expires_at <= ?",
                 (now,),
             )
-        return [_handle(r) for r in rows]
+    return handles
+
+
+def purge_expired(now: int | None = None) -> list[dict]:
+    """Delete expired handles and return them.
+
+    Each handle is offered to the optional cloud-cleanup handler first, so the
+    paid-for cloud object is removed whenever an SDK client is available. The
+    handler is best-effort; the local row is deleted either way to keep the
+    registry bounded. Explicit callers (cleanup tools/tests) get the synchronous
+    form; opportunistic GC uses :func:`_maybe_purge_expired`, which deletes the
+    local rows synchronously and runs this handler off the request thread.
+    """
+    handles = _delete_expired_rows(now or _now())
+    handler = _EXPIRED_HANDLER
+    if handler is not None:
+        _cleanup_handles(handler, handles)
+    return handles
 
 
 def count() -> int:
@@ -403,11 +607,14 @@ def count() -> int:
         return conn.execute("SELECT COUNT(*) FROM file_handles").fetchone()[0]
 
 
-def list_files() -> list[dict]:
-    """All ready handles (used by future admin/list tools and diagnostics)."""
+def list_files(limit: int | None = None, offset: int = 0) -> list[dict]:
+    """Ready handles, newest first, optionally paged."""
+    sql = ("SELECT * FROM file_handles WHERE status = ? "
+           "ORDER BY created_at DESC, uuid")
+    params: list = [_STATUS_READY]
+    if limit is not None:
+        sql += " LIMIT ? OFFSET ?"
+        params.extend([max(0, int(limit)), max(0, int(offset))])
     with _connect() as conn:
-        rows = conn.execute(
-            "SELECT * FROM file_handles WHERE status = ? ORDER BY created_at DESC",
-            (_STATUS_READY,),
-        ).fetchall()
-        return [_handle(r) for r in rows]
+        rows = conn.execute(sql, params).fetchall()
+    return [_handle(r) for r in rows]

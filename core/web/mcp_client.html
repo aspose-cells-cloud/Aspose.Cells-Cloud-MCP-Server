@@ -1,0 +1,1728 @@
+<!DOCTYPE html>
+<!--
+<copyright company="Aspose" file="core/web/mcp_client.html">
+  Copyright (c) 2026 Aspose.Cells Cloud
+</copyright>
+<summary>
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
+
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
+
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
+</summary>
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- The MCP endpoint path this page should default to. When served by the
+     server's own GET /cells/mcp/client route, mcp_server.py replaces __MCP_PATH__ with
+     the deployment's real MCP_PATH (/mcp in the images, /cells/mcp in the k8s
+     manifests). Opened straight from disk the placeholder is left untouched,
+     and defaultUrl() below detects that and falls back to the public endpoint
+     instead. -->
+<meta name="mcp-path" content="__MCP_PATH__">
+<title>Aspose.Cells Cloud MCP — Browser Client</title>
+<!--
+  Single-file browser client for the Aspose.Cells Cloud MCP Server
+  (streamable-http). Double-click to open — no Node, no npm, no build step.
+
+  ==================== HOW TO OPEN THIS PAGE ====================
+  OPEN IT FROM THE SERVER, not from disk:
+
+      http(s)://<your-mcp-host>/cells/mcp/client
+
+  That route (mcp_server.py, @mcp.custom_route("/cells/mcp/client")) serves this exact
+  file from the same origin as the MCP endpoint, so the browser performs no
+  cross-origin check at all and everything just works. The URL field defaults
+  to that origin automatically.
+
+  Opening the file directly from disk still works, but the page then targets
+  the public endpoint cross-origin — and the deployed server sends NO CORS
+  headers, so the browser blocks it. Verified against
+  https://api.aspose.cloud/cells/mcp:
+
+    OPTIONS /cells/mcp   -> 405 Method Not Allowed, no Access-Control-Allow-Origin
+    POST    /cells/mcp   -> 200, but the response carries no CORS header at all
+
+  A POST here is never a "simple" request (it sets content-type: application/json),
+  so the browser sends a preflight OPTIONS first, that preflight gets 405, and
+  the real request is never sent. The page detects exactly this and says so,
+  instead of showing an opaque "Failed to fetch" — see the note at the bottom
+  of this file if you really do need to host it off-origin.
+  ===============================================================
+
+  Protocol notes — same four facts as scripts/mcp_client.js, each verified live:
+   - Responses are an SSE stream (`event: message` + `data: <json>`), not a JSON
+     body, so they must be parsed as event-stream frames.
+   - `initialize` returns an `mcp-session-id` response header that every later
+     request must carry, and `notifications/initialized` must be sent first.
+   - POST only. GET returns 406, and the URL with a trailing slash returns 307,
+     so the path is normalized below.
+   - The endpoint is anonymous — no bearer token.
+
+  Plain <script>, not <script type="module">: a module script is subject to its
+  own CORS check, which fails under file:// where the origin is `null`. Nothing
+  here needs imports, so a classic script avoids the problem entirely.
+-->
+<style>
+  :root {
+    --bg: #14161a; --panel: #1c1f26; --line: #2c313b;
+    --fg: #e6e8ec; --dim: #9299a6; --accent: #4c9aff;
+    --ok: #3fb950; --err: #f85149; --warn: #d29922;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 20px; background: var(--bg); color: var(--fg);
+    font: 14px/1.5 "Segoe UI", system-ui, sans-serif;
+  }
+  h1 {
+    display: flex; align-items: center; gap: 10px;
+    font-size: 17px; margin: 0 0 4px; font-weight: 600;
+  }
+  h1 svg { flex: 0 0 auto; width: 36px; height: 36px; }
+  .sub { color: var(--dim); font-size: 12px; margin-bottom: 18px; }
+  .panel {
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: 8px; padding: 14px; margin-bottom: 14px;
+  }
+  label { display: block; color: var(--dim); font-size: 12px; margin-bottom: 5px; }
+  input, textarea, button, select {
+    font: inherit; color: var(--fg); background: #0f1115;
+    border: 1px solid var(--line); border-radius: 6px; padding: 7px 9px;
+  }
+  input, textarea, select { width: 100%; }
+  textarea { font-family: ui-monospace, Consolas, monospace; resize: vertical; }
+  button {
+    background: var(--accent); border-color: var(--accent); color: #06111f;
+    font-weight: 600; cursor: pointer; padding: 7px 16px;
+  }
+  button:hover:not(:disabled) { filter: brightness(1.1); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.ghost { background: transparent; color: var(--fg); border-color: var(--line); font-weight: 400; }
+  .row { display: flex; gap: 8px; align-items: flex-end; }
+  .row > *:first-child { flex: 1; }
+  pre {
+    font-family: ui-monospace, Consolas, monospace; font-size: 12.5px;
+    white-space: pre-wrap; word-break: break-word; margin: 0; max-height: 340px;
+    overflow: auto;
+  }
+  .status { font-size: 13px; padding: 9px 11px; border-radius: 6px; background: #0f1115; border: 1px solid var(--line); }
+  .status.ok   { border-color: var(--ok);   color: var(--ok); }
+  .status.err  { border-color: var(--err);  color: var(--err); }
+  .status.warn { border-color: var(--warn); color: var(--warn); }
+  .status b { color: inherit; }
+  .status .detail { color: var(--dim); margin-top: 6px; font-size: 12px; }
+  .tools { max-height: 230px; overflow: auto; margin-top: 10px; }
+  .tool { padding: 6px 8px; border-radius: 5px; cursor: pointer; }
+  .tool:hover { background: #232833; }
+  .tool.sel { background: #232833; box-shadow: inset 2px 0 0 var(--accent); }
+  .tool .n { font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; }
+  .tool .d { color: var(--dim); font-size: 12px; }
+  .muted { color: var(--dim); }
+  .hint { color: var(--dim); font-size: 12px; margin-top: 8px; }
+  code { font-family: ui-monospace, Consolas, monospace; background: #0f1115; padding: 1px 5px; border-radius: 4px; }
+
+  /* binary export */
+  #exportPanel { border-color: var(--accent); }
+  #exportName { font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; }
+  #download { flex: 0 0 auto; }
+  .export-meta { color: var(--dim); font-size: 12px; margin-top: 8px; }
+  .export-meta .badge {
+    color: #06111f; background: var(--ok); font-size: 11px; font-weight: 700;
+    border-radius: 3px; padding: 0 5px; margin-right: 6px;
+  }
+
+  /* generated parameter form */
+  .param { padding: 9px 0; border-top: 1px solid var(--line); }
+  .param:first-child { border-top: 0; }
+  .param > .plabel {
+    display: flex; align-items: center; gap: 7px; margin-bottom: 5px;
+    font-size: 12.5px; color: var(--fg);
+  }
+  .param .pname { font-family: ui-monospace, Consolas, monospace; }
+  .param .req { color: var(--err); font-weight: 700; }
+  .param .ptype {
+    color: var(--dim); font-size: 11px; border: 1px solid var(--line);
+    border-radius: 3px; padding: 0 5px;
+  }
+  .param .b64tag {
+    color: #06111f; background: var(--warn); font-size: 11px; font-weight: 700;
+    border-radius: 3px; padding: 0 5px;
+  }
+  .param .pdesc { color: var(--dim); font-size: 12px; margin-top: 5px; white-space: pre-wrap; }
+  .param .pmeta { color: var(--warn); font-size: 12px; margin-top: 5px; }
+  .param .pmeta.ok { color: var(--ok); }
+  .param input[type=text].placeholder { color: var(--dim); }
+  details.raw { margin-top: 12px; }
+  details.raw summary { cursor: pointer; color: var(--dim); font-size: 12px; }
+</style>
+</head>
+<body>
+
+<h1>
+  <!-- Brand mark: the Aspose.Cells plugin icon with the "AI" badge replaced by
+       a tight, joined "mcp". It is also wired up as the favicon at the bottom
+       of this file, so the browser tab shows the same mark. -->
+  <svg id="brandIcon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 272 272" role="img" aria-label="Aspose.Cells Cloud MCP">
+    <polygon fill="#ffffff" points="213.8 63.1 206.4 58.4 12.4 58.4 5 65.7 5 260.2 9.8 266.5 154.8 266.5 213.8 191.7 213.8 63.1"/>
+    <path fill="#22bae6" fill-rule="evenodd" d="M68.3,196.6c0-20.9,7.3-38.7,22-53.4,14.6-14.7,32.4-22,53.4-22s38.4,7.3,53.2,22,22.1,32.4,22.1,53.4-7.4,38.5-22.1,53.2c-14.8,14.8-32.5,22.1-53.2,22.1s-38.8-7.4-53.4-22.1c-14.7-14.7-22-32.5-22-53.2"/>
+    <path fill="#22bae6" fill-rule="evenodd" d="M218.9,196.6h-8.8v-127.2c0-3.2-1.1-5.4-3.5-6.6-.8-.4-1.8-.7-2.8-.9l-1.3-.2H16.4c-3.3,0-5.5,1.1-6.6,3.4-.6,1.3-1,2.7-1.1,4.2v186.2c0,3.2,1.1,5.4,3.4,6.5,1.3.6,2.7,1.1,4.2,1.1h123.4l3.9,8.8H13.6c-2.3,0-4.5-.6-6.8-1.7-4.5-2.2-6.8-6.2-6.8-11.9V66.6c0-2.3.6-4.5,1.8-6.8,2.3-4.5,6.2-6.8,11.9-6.8h191.6l2.1.2c1.7.2,3.3.7,4.7,1.5,4.5,2.3,6.8,6.2,6.8,11.9v130h0Z"/>
+    <path fill="#22bae6" d="M47.2,88.2c-4.4,0-7.9,1.5-10.4,4.7-2.5,3.1-3.8,7.5-3.8,12.9,0,5.8,1.2,10.1,3.6,13.1,2.4,2.9,5.9,4.4,10.5,4.4,2,0,3.9-.2,5.8-.6s3.8-.9,5.8-1.5v6.6c-3.7,1.4-7.9,2.1-12.5,2.1-6.9,0-12.1-2.1-15.8-6.2s-5.5-10.1-5.5-17.8c0-4.9.9-9.2,2.7-12.8,1.8-3.7,4.4-6.5,7.7-8.4,3.4-1.9,7.3-2.9,11.8-2.9,4.8,0,9.2,1,13.2,3l-2.7,6.2c-1.5-.7-3.2-1.4-5-1.9-1.6-.6-3.4-.9-5.4-.9Z"/>
+    <g fill="#ffffff">
+      <rect x="104.8" y="161.9" width="30.7" height="15.8"/>
+      <rect x="104.8" y="189.9" width="30.7" height="15.9"/>
+      <rect x="104.8" y="215.3" width="30.7" height="15.9"/>
+      <rect x="151.8" y="161.9" width="30.7" height="15.8"/>
+      <rect x="151.8" y="189.9" width="30.7" height="15.9"/>
+    </g>
+    <!-- Badge: the plugin's AI circle widened into a pill so the three joined
+         letters fit; negative letter-spacing keeps them touching. -->
+    <rect x="114" y="2" width="153" height="113" rx="56.5" fill="#ffffff" stroke="#dadada" stroke-width="2"/>
+    <text x="190.5" y="86" text-anchor="middle" font-family="Segoe UI, Arial, Helvetica, sans-serif" font-size="72" font-weight="700" letter-spacing="-5" fill="#22bae6">mcp</text>
+  </svg>
+  <span>Aspose.Cells Cloud MCP — Browser Client</span>
+</h1>
+<div class="sub">Pure JavaScript, single file, runs with a double-click. Protocol: streamable-http / MCP 2024-11-05</div>
+
+<div class="panel">
+  <label for="url">MCP Endpoint</label>
+  <div class="row">
+    <input id="url" value="https://api.aspose.cloud/cells/mcp" spellcheck="false">
+    <button id="connect">Connect</button>
+  </div>
+  <div class="row" style="margin-top:8px">
+    <input id="apiKey" type="password" spellcheck="false" autocomplete="off"
+           placeholder="API key (only if the server sets MCP_AUTH_MODE=apikey)">
+  </div>
+  <div class="hint">
+    When served by the server this defaults to the current origin (the <code>/cells/mcp/client</code> route — same origin, no CORS) ·
+    Local container: <code>http://127.0.0.1:28080/cells/mcp</code> ·
+    A trailing slash is stripped automatically (the server 307-redirects paths that carry one)
+  </div>
+</div>
+
+<div class="panel">
+  <div id="status" class="status">Not connected.</div>
+</div>
+
+<div class="panel" id="toolsPanel" hidden>
+  <label>Tools (click to select; the parameter form below is generated from its inputSchema)</label>
+  <div id="tools" class="tools"></div>
+</div>
+
+<div class="panel" id="callPanel" hidden>
+  <label for="tool">Method to call</label>
+  <select id="tool"></select>
+  <div id="params" style="margin-top:12px"></div>
+  <div class="row" style="margin-top:14px">
+    <div><button id="call" style="width:100%">Call</button></div>
+    <button id="reset" class="ghost" style="flex:0 0 auto">Clear parameters</button>
+  </div>
+  <details class="raw">
+    <summary>Parameter preview (the JSON actually sent)</summary>
+    <pre id="preview" class="muted" style="margin-top:8px">—</pre>
+  </details>
+</div>
+
+<div class="panel" id="filesPanel" hidden>
+  <div class="row" style="align-items:center; margin-bottom:8px">
+    <label style="margin:0">Stored files</label>
+    <button id="refreshFiles" class="ghost" style="flex:0 0 auto"
+            title="List the files this server still stores">Refresh</button>
+  </div>
+  <div id="filesList" class="muted">—</div>
+  <div class="hint">
+    Files are stored in Aspose Cloud Storage. <b>Link</b> mints a short-lived
+    download URL; <b>Delete</b> removes the cloud object and its handle.
+  </div>
+</div>
+
+<div class="panel">
+  <div class="row" style="align-items:center; margin-bottom:8px">
+    <label style="margin:0">Output</label>
+    <button id="saveOutput" class="ghost" style="flex:0 0 auto" disabled
+            title="Decode the raw result of the last call as Base64 and save it as a file">Save output as file…</button>
+  </div>
+  <pre id="out" class="muted">—</pre>
+</div>
+
+<!-- Shown automatically when a tool result decodes as Base64 file content, or
+     when "Save output as file…" forces the conversion. The name — including
+     its extension — is pre-filled from the call that produced it and stays
+     editable. -->
+<div class="panel" id="exportPanel" hidden>
+  <label for="exportName">File export — save as file</label>
+  <div class="row">
+    <input id="exportName" spellcheck="false" placeholder="File name">
+    <button id="download">Download</button>
+  </div>
+  <div class="export-meta" id="exportMeta"></div>
+</div>
+
+<script>
+'use strict';
+
+(function () {
+  var PROTOCOL_VERSION = '2024-11-05';
+  var CLIENT_INFO = { name: 'aspose-cells-cloud-mcp-client-html', version: '1.0.0' };
+  // Generous by default: a tool call delegates the real work to Aspose Cloud,
+  // and the server's own per-call bound is MCP_CLOUD_TIMEOUT_SECONDS (300s).
+  var TIMEOUT_MS = 180000;
+
+  var $ = function (id) { return document.getElementById(id); };
+
+  /* ------------------------------------------------------------------ *
+   * Protocol layer — identical logic to scripts/mcp_client.js
+   * ------------------------------------------------------------------ */
+
+  /** Collect the JSON payloads carried by `data:` lines of an SSE response. */
+  function parseSse(text) {
+    var payloads = [];
+    var blocks = text.split(/\r?\n\r?\n/);
+    for (var i = 0; i < blocks.length; i++) {
+      var lines = blocks[i].split(/\r?\n/);
+      var data = '';
+      for (var j = 0; j < lines.length; j++) {
+        if (lines[j].indexOf('data:') === 0) data += lines[j].slice(5).trim();
+      }
+      if (!data || data === '[DONE]') continue;
+      try {
+        payloads.push(JSON.parse(data));
+      } catch (e) {
+        // A non-JSON frame (a keep-alive, say) is not an error: skip it.
+      }
+    }
+    return payloads;
+  }
+
+  function McpHttpClient(url) {
+    // The endpoint 307-redirects `/cells/mcp/` to `/cells/mcp`; asking for the
+    // canonical path avoids relying on the browser to replay a POST body
+    // across a redirect (which fetch does not do cleanly for non-simple POSTs).
+    this.url = url.replace(/\/+$/, '');
+    this.sessionId = null;
+    this.apiKey = null;
+    this.nextId = 1;
+    this.timeoutMs = TIMEOUT_MS;
+  }
+
+  McpHttpClient.prototype._post = function (body) {
+    var self = this;
+    var headers = {
+      'content-type': 'application/json',
+      // The server replies with text/event-stream; advertise both, per the spec.
+      'accept': 'application/json, text/event-stream'
+    };
+    if (this.sessionId) headers['mcp-session-id'] = this.sessionId;
+    if (this.apiKey) headers['authorization'] = 'Bearer ' + this.apiKey;
+
+    var controller = new AbortController();
+    var timer = setTimeout(function () { controller.abort(); }, this.timeoutMs);
+
+    return fetch(this.url, {
+      method: 'POST',
+      headers: headers,
+      body: JSON.stringify(body),
+      signal: controller.signal
+    }).then(function (response) {
+      clearTimeout(timer);
+
+      // Capture the session id from whichever response introduces it.
+      //
+      // NOTE: for this to be non-null the server MUST send
+      // `Access-Control-Expose-Headers: mcp-session-id`. Without it the header
+      // is present on the wire but invisible to JavaScript, and every request
+      // after `initialize` fails.
+      var session = response.headers.get('mcp-session-id');
+      if (session) self.sessionId = session;
+
+      if (!response.ok) {
+        return response.text().then(function (t) {
+          throw new Error('HTTP ' + response.status + ' ' + response.statusText +
+            (t ? ': ' + t.slice(0, 400) : ''));
+        }, function () {
+          throw new Error('HTTP ' + response.status + ' ' + response.statusText);
+        });
+      }
+
+      return response.text().then(function (text) {
+        // A notification may be acknowledged with 202 and an empty body.
+        if (!text.trim()) return [];
+
+        var contentType = response.headers.get('content-type') || '';
+        if (contentType.indexOf('text/event-stream') !== -1) return parseSse(text);
+        try {
+          return [JSON.parse(text)];
+        } catch (e) {
+          throw new Error('could not parse response as JSON or SSE: ' + text.slice(0, 300));
+        }
+      });
+    }, function (err) {
+      clearTimeout(timer);
+      if (err && err.name === 'AbortError') {
+        throw new Error('Request timed out after ' + (self.timeoutMs / 1000) + ' seconds');
+      }
+      throw err;
+    });
+  };
+
+  McpHttpClient.prototype._request = function (method, params) {
+    var self = this;
+    var id = this.nextId++;
+    return this._post({ jsonrpc: '2.0', id: id, method: method, params: params })
+      .then(function (payloads) {
+        var match = null;
+        for (var i = 0; i < payloads.length; i++) {
+          if (payloads[i] && payloads[i].id === id) { match = payloads[i]; break; }
+        }
+        if (!match) match = payloads[payloads.length - 1];
+        if (!match) throw new Error('no response payload for ' + method);
+        if (match.error) {
+          throw new Error(method + ' failed: ' + (match.error.message || JSON.stringify(match.error)));
+        }
+        return match.result;
+      });
+  };
+
+  McpHttpClient.prototype.connect = function () {
+    var self = this;
+    return this._request('initialize', {
+      protocolVersion: PROTOCOL_VERSION,
+      capabilities: {},
+      clientInfo: CLIENT_INFO
+    }).then(function (result) {
+      // Required before any other method; the spec has the server ignore or
+      // reject other requests until it arrives. Acknowledged with 202 + empty
+      // body, which _post turns into an empty array.
+      return self._post({ jsonrpc: '2.0', method: 'notifications/initialized' })
+        .then(function () { return result; });
+    });
+  };
+
+  McpHttpClient.prototype.listTools = function () {
+    return this._request('tools/list', {}).then(function (r) { return r.tools || []; });
+  };
+
+  McpHttpClient.prototype.callTool = function (name, args) {
+    return this._request('tools/call', { name: name, arguments: args });
+  };
+
+  /** Terminate the session server-side; best-effort, never fatal. */
+  McpHttpClient.prototype.close = function () {
+    if (!this.sessionId) return Promise.resolve();
+    var controller = new AbortController();
+    var timer = setTimeout(function () { controller.abort(); }, 10000);
+    var headers = { 'mcp-session-id': this.sessionId, 'accept': 'application/json, text/event-stream' };
+    if (this.apiKey) headers['authorization'] = 'Bearer ' + this.apiKey;
+    return fetch(this.url, {
+      method: 'DELETE',
+      headers: headers,
+      signal: controller.signal
+    }).catch(function () {
+      // The session expires on its own; a failed DELETE must not fail the run.
+    }).then(function () { clearTimeout(timer); });
+  };
+
+  /* ------------------------------------------------------------------ *
+   * Failure diagnosis
+   * ------------------------------------------------------------------ */
+
+  /**
+   * Distinguish "the network is broken" from "the server sent no CORS headers".
+   *
+   * A cross-origin fetch that fails CORS rejects with a bare TypeError, which is
+   * indistinguishable from an unreachable host. Re-issuing the same request with
+   * mode:'no-cors' separates them: that mode skips the CORS check entirely, so
+   *   - it resolves with an opaque response  -> the server answered, therefore
+   *     the failure above WAS CORS (this is the usual case here);
+   *   - it also rejects                      -> the host really is unreachable.
+   * The opaque response has status 0 and no readable headers by design.
+   */
+  function diagnose(url) {
+    return fetch(url, {
+      method: 'POST',
+      mode: 'no-cors',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' })
+    }).then(function () {
+      return 'cors';
+    }, function () {
+      return 'network';
+    });
+  }
+
+  function showStatus(kind, html) {
+    var el = $('status');
+    el.className = 'status ' + kind;
+    el.innerHTML = html;
+  }
+
+  function showOutput(text) {
+    var el = $('out');
+    el.className = '';
+    el.textContent = text;
+  }
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+
+  /**
+   * The endpoint the URL field starts on.
+   *
+   * Served from this server's own GET /cells/mcp/client route, the page is SAME-ORIGIN
+   * with the MCP endpoint, so it just points back at that origin — and a
+   * same-origin request is never subject to the CORS check, which is exactly
+   * why that route exists. The path is read from the mcp-path meta tag, which
+   * /cells/mcp/client fills in with the deployment's real MCP_PATH (/mcp in the images,
+   * /cells/mcp in the k8s manifests).
+   *
+   * Opened straight from disk there is no http origin and the meta tag still
+   * holds its __MCP_PATH__ placeholder; either way the public endpoint is used,
+   * which is what someone double-clicking the file most likely wants.
+   */
+  function defaultUrl() {
+    if (location.protocol !== 'http:' && location.protocol !== 'https:') {
+      return 'https://api.aspose.cloud/cells/mcp';
+    }
+    var meta = document.querySelector('meta[name="mcp-path"]');
+    var path = meta ? meta.content : '';
+    if (!path || path.indexOf('__') === 0) path = '/mcp';
+    if (path.charAt(0) !== '/') path = '/' + path;
+    return location.origin + path;
+  }
+
+  /* ------------------------------------------------------------------ *
+   * Parameter form — generated from each tool's inputSchema
+   * ------------------------------------------------------------------ */
+
+  /**
+   * A parameter is treated as raw file content when its name ends in
+   * `b64string`. Checked against every live tool: exactly 4 parameters match
+   * (file_content_b64string, spreadsheet_b64string x2, ods_b64string). They all
+   * carry file content (two are optional aliases on `convert`), so there are no
+   * false positives. These are the only parameters that want a file picker
+   * instead of typing.
+   */
+  function isBase64Param(name) { return /b64string$/i.test(name); }
+
+  /** Long-form JSON goes in a textarea; everything else is a single line. */
+  function wantsTextarea(name, schema) {
+    return /json/i.test(name) || /json/i.test(schema.description || '');
+  }
+
+  // Above this many characters the value is kept in memory but NOT put in the
+  // <textarea>: assigning a multi-megabyte string to a DOM value locks up the
+  // page, and the user cannot read it anyway. A base64 of a modest 2 MB
+  // workbook is already ~2.7M characters.
+  var MAX_INLINE_CHARS = 4096;
+
+  var currentTool = null;
+  // Full parameter values, keyed by parameter name. This is the single source
+  // of truth for what gets sent — the DOM only ever holds a display copy, so a
+  // truncated preview can never leak into the request.
+  var values = {};
+  var inputs = {};
+  var truncated = {};
+
+  // Names of files picked for a *b64string parameter, so a conversion result
+  // can be saved under a meaningful name (book1.pdf) rather than "output.bin".
+  var sourceFileNames = {};
+  // file_uuid -> original name, recorded when upload_file succeeds, so a later
+  // download_file of that uuid can recover the name the user uploaded with.
+  var uploadNames = {};
+
+  function markPreview(el, on) {
+    el.readOnly = on;
+    if (on) { el.classList.add('placeholder'); } else { el.classList.remove('placeholder'); }
+  }
+
+  function renderForm(tool) {
+    currentTool = tool;
+    values = {}; inputs = {}; truncated = {}; sourceFileNames = {};
+
+    var box = $('params');
+    box.innerHTML = '';
+
+    var schema = tool.inputSchema || {};
+    var props = schema.properties || {};
+    var required = schema.required || [];
+    var names = Object.keys(props);   // schema order is meaningful; keep it
+
+    if (!names.length) {
+      var none = document.createElement('div');
+      none.className = 'muted';
+      none.textContent = 'This tool takes no parameters — call it directly.';
+      box.appendChild(none);
+      updatePreview();
+      return;
+    }
+
+    for (var i = 0; i < names.length; i++) {
+      box.appendChild(buildParamRow(names[i], props[names[i]], required.indexOf(names[i]) !== -1));
+    }
+    updatePreview();
+  }
+
+  function buildParamRow(name, schema, isRequired) {
+    var row = document.createElement('div');
+    row.className = 'param';
+
+    // --- label: name + required marker + type badge + base64 badge ---
+    var label = document.createElement('div');
+    label.className = 'plabel';
+
+    var nameEl = document.createElement('span');
+    nameEl.className = 'pname';
+    nameEl.textContent = name;
+    label.appendChild(nameEl);
+
+    if (isRequired) {
+      var req = document.createElement('span');
+      req.className = 'req';
+      req.textContent = '*';
+      req.title = 'Required';
+      label.appendChild(req);
+    }
+
+    var typeEl = document.createElement('span');
+    typeEl.className = 'ptype';
+    typeEl.textContent = schema.type || 'any';
+    label.appendChild(typeEl);
+
+    if (isBase64Param(name)) {
+      var b64 = document.createElement('span');
+      b64.className = 'b64tag';
+      b64.textContent = 'base64 file content';
+      label.appendChild(b64);
+    }
+    row.appendChild(label);
+
+    // --- control ---
+    row.appendChild(buildControl(name, schema));
+
+    // --- description from the schema, verbatim ---
+    if (schema.description) {
+      var desc = document.createElement('div');
+      desc.className = 'pdesc';
+      desc.textContent = schema.description;
+      row.appendChild(desc);
+    }
+    return row;
+  }
+
+  function buildControl(name, schema) {
+    var wrap = document.createElement('div');
+
+    if (isBase64Param(name)) return buildFileControl(name, wrap);
+
+    if (schema.type === 'boolean') {
+      // Deliberately a three-state select rather than a checkbox: an optional
+      // boolean that is simply omitted keeps the SERVER's default, which may be
+      // true. A checkbox would silently send false for "untouched", overriding
+      // that default. Here "Not set" omits the key entirely.
+      var sel = document.createElement('select');
+      [['', 'Not set (use server default)'], ['true', 'true'], ['false', 'false']].forEach(function (pair) {
+        var o = document.createElement('option');
+        o.value = pair[0];
+        o.textContent = pair[1];
+        sel.appendChild(o);
+      });
+      sel.onchange = function () { values[name] = sel.value; updatePreview(); };
+      inputs[name] = sel;
+      values[name] = '';
+      wrap.appendChild(sel);
+      return wrap;
+    }
+
+    if (schema.type === 'integer' || schema.type === 'number') {
+      var num = document.createElement('input');
+      num.type = 'number';
+      if (schema.type === 'integer') num.step = '1';
+      num.placeholder = schema.default !== undefined ? String(schema.default) : '(leave blank to use the server default)';
+      num.oninput = function () { values[name] = num.value; updatePreview(); };
+      inputs[name] = num;
+      values[name] = '';
+      wrap.appendChild(num);
+      return wrap;
+    }
+
+    // string (and anything unrecognized: fall back to text, never fail)
+    var el;
+    if (wantsTextarea(name, schema)) {
+      el = document.createElement('textarea');
+      el.rows = 3;
+      el.spellcheck = false;
+    } else {
+      el = document.createElement('input');
+      el.type = 'text';
+      el.spellcheck = false;
+    }
+    el.placeholder = schema.default !== undefined ? String(schema.default) : '(leave blank to use the server default)';
+    el.oninput = function () {
+      // A real edit overrides any file-derived value: the user typed it.
+      truncated[name] = false;
+      markPreview(el, false);
+      values[name] = el.value;
+      updatePreview();
+    };
+    inputs[name] = el;
+    values[name] = '';
+    wrap.appendChild(el);
+    return wrap;
+  }
+
+  /**
+   * File picker for a `*b64string` parameter.
+   *
+   * The chosen file is read with FileReader.readAsDataURL and the `data:...;base64,`
+   * prefix is stripped, leaving the bare base64 the schema asks for. The full
+   * value lives in `values[name]`; the textbox shows it only when it is small
+   * enough to be readable (see MAX_INLINE_CHARS).
+   */
+  function buildFileControl(name, wrap) {
+    var bar = document.createElement('div');
+    bar.className = 'row';
+
+    var box = document.createElement('input');
+    box.type = 'text';
+    box.spellcheck = false;
+    box.placeholder = 'Use the button on the right to pick a file (converted to base64 automatically), or paste directly';
+    box.oninput = function () {
+      truncated[name] = false;
+      markPreview(box, false);
+      values[name] = box.value;
+      // Typed/pasted content is no longer the file the picker chose, so the
+      // source name (used to name a converted result) no longer applies.
+      sourceFileNames[name] = '';
+      updatePreview();
+    };
+    inputs[name] = box;
+    values[name] = '';
+    bar.appendChild(box);
+
+    var picker = document.createElement('input');
+    picker.type = 'file';
+    picker.style.display = 'none';
+    picker.onchange = function () {
+      var file = picker.files && picker.files[0];
+      if (!file) return;
+      readFileAsBase64(file, function (b64, err) {
+        if (err) {
+          setMeta(wrap, name, 'Failed to read file: ' + err, false);
+          return;
+        }
+        setValue(name, b64);
+        sourceFileNames[name] = file.name;
+        var meta = file.name + '  ' + formatBytes(file.size) +
+          '  →  base64 ' + formatBytes(b64.length) + ' chars';
+        setMeta(wrap, name, meta + (b64.length > MAX_INLINE_CHARS
+          ? ' (too large to show in the box, but it will be sent in full)' : ''), true);
+
+        // upload_file takes file_content_b64string + file_name as a pair, so a
+        // chosen file should also name itself rather than making the user
+        // retype a filename the browser already knows.
+        if (values.file_name === '' && inputs.file_name) {
+          values.file_name = file.name;
+          inputs.file_name.value = file.name;
+        }
+        updatePreview();
+      });
+      picker.value = '';   // allow re-picking the same file
+    };
+
+    var btn = document.createElement('button');
+    btn.className = 'ghost';
+    btn.textContent = 'Choose file…';
+    btn.style.flex = '0 0 auto';
+    btn.onclick = function () { picker.click(); };
+
+    var clr = document.createElement('button');
+    clr.className = 'ghost';
+    clr.textContent = 'Clear';
+    clr.style.flex = '0 0 auto';
+    clr.onclick = function () {
+      values[name] = '';
+      box.value = '';
+      truncated[name] = false;
+      sourceFileNames[name] = '';
+      markPreview(box, false);
+      setMeta(wrap, name, '', true);
+      updatePreview();
+    };
+
+    bar.appendChild(picker);
+    bar.appendChild(btn);
+    bar.appendChild(clr);
+    wrap.appendChild(bar);
+
+    // meta line, filled in once a file is chosen
+    var meta = document.createElement('div');
+    meta.className = 'pmeta';
+    meta.hidden = true;
+    wrap.appendChild(meta);
+    wrap.__meta = meta;
+
+    return wrap;
+  }
+
+  function setMeta(wrap, name, text, ok) {
+    var el = wrap.__meta;
+    if (!el) return;
+    el.hidden = !text;
+    el.textContent = text;
+    el.className = 'pmeta' + (ok ? ' ok' : '');
+  }
+
+  /** Store the authoritative value and mirror it into the textbox. */
+  function setValue(name, fullValue) {
+    values[name] = fullValue;
+    var box = inputs[name];
+    if (!box) return;
+    if (fullValue.length > MAX_INLINE_CHARS) {
+      box.value = fullValue.slice(0, 48) + ' … (full content saved, ' + fullValue.length + ' characters)';
+      truncated[name] = true;
+      markPreview(box, true);
+    } else {
+      box.value = fullValue;
+      truncated[name] = false;
+      markPreview(box, false);
+    }
+  }
+
+  function readFileAsBase64(file, cb) {
+    var reader = new FileReader();
+    reader.onload = function () {
+      var s = String(reader.result);
+      // "data:application/vnd...;base64,AAAA" -> "AAAA". The comma is guaranteed
+      // by the data-URL format, but fall back to the whole string if absent.
+      var comma = s.indexOf(',');
+      cb(comma === -1 ? s : s.slice(comma + 1));
+    };
+    reader.onerror = function () {
+      cb(null, (reader.error && reader.error.message) || 'FileReader error');
+    };
+    reader.readAsDataURL(file);
+  }
+
+  /* ------------------------------------------------------------------ *
+   * Binary export — tool results that are Base64 file content
+   * ------------------------------------------------------------------ */
+
+  /**
+   * Tools whose text result is raw Base64 file content (not JSON, not a uuid).
+   * Per mcp_server.py: every conversion returns Base64 from core/convert.py's
+   * `_read_and_remove`, and download_file returns Base64 from core/io.py.
+   *
+   * The list is explicit on purpose: a result like a uuid or the text "true"
+   * can be valid Base64 alphabet, so shape alone must not trigger a download.
+   */
+  var BASE64_OUTPUT_TOOLS = {
+    convert: true,
+    download_file: true
+  };
+
+  // Kept in sync with core/formats.py's _SAVE_FORMATS / _LOAD_FORMATS: every
+  // format the server can return has an entry here.
+  var MIME_BY_EXT = {
+    pdf: 'application/pdf',
+    csv: 'text/csv',
+    tsv: 'text/tab-separated-values',
+    json: 'application/json',
+    txt: 'text/plain',
+    md: 'text/markdown',
+    xml: 'application/xml',
+    html: 'text/html',
+    xhtml: 'application/xhtml+xml',
+    mhtml: 'multipart/related',
+    svg: 'image/svg+xml',
+    xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    xls: 'application/vnd.ms-excel',
+    xlsb: 'application/vnd.ms-excel.sheet.binary.macroEnabled.12',
+    xlsm: 'application/vnd.ms-excel.sheet.macroEnabled.12',
+    xltx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.template',
+    xltm: 'application/vnd.ms-excel.template.macroEnabled.12',
+    ods: 'application/vnd.oasis.opendocument.spreadsheet',
+    ots: 'application/vnd.oasis.opendocument.spreadsheet-template',
+    fods: 'application/vnd.oasis.opendocument.spreadsheet-flat-xml',
+    odt: 'application/vnd.oasis.opendocument.text',
+    ott: 'application/vnd.oasis.opendocument.text-template',
+    odp: 'application/vnd.oasis.opendocument.presentation',
+    otp: 'application/vnd.oasis.opendocument.presentation-template',
+    xps: 'application/vnd.ms-xpsdocument',
+    docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    png: 'image/png',
+    jpg: 'image/jpeg',
+    gif: 'image/gif',
+    bmp: 'image/bmp',
+    tif: 'image/tiff',
+    tiff: 'image/tiff',
+    webp: 'image/webp',
+    emf: 'image/emf',
+    zip: 'application/zip',
+    epub: 'application/epub+zip',
+    dif: 'text/plain',
+    dbf: 'application/x-dbf',
+    pcl: 'application/vnd.hp-pcl',
+    sql: 'application/sql',
+    rtf: 'application/rtf',
+    numbers: 'application/vnd.apple.numbers',
+    sxc: 'application/vnd.sun.xml.calc'
+  };
+
+  // OOXML workbook flavours all share the PK/ZIP signature and differ only in
+  // their package internals, so the declared format outranks a sniff between
+  // two members of this family.
+  var OOXML_EXTS = { xlsx: true, xlsm: true, xlsb: true, xltx: true, xltm: true };
+
+  var lastExport = null;
+
+  /**
+   * Strip an optional `data:...;base64,` prefix and all whitespace.
+   *
+   * Runs on every successful tool result, most of which are JSON — so the
+   * character check below rejects early (a leading `{` does it immediately)
+   * and the whitespace copy is only made when there actually is whitespace.
+   */
+  function normalizeBase64(text) {
+    var s = String(text == null ? '' : text).trim();
+    if (/^data:[^,]*;base64,/i.test(s)) s = s.slice(s.indexOf(',') + 1);
+    if (s.length < 4) return null;
+
+    var hasWhitespace = false;
+    for (var i = 0; i < s.length; i++) {
+      var c = s.charCodeAt(i);
+      if (c === 32 || c === 9 || c === 10 || c === 13) { hasWhitespace = true; continue; }
+      var allowed = (c >= 65 && c <= 90) ||   // A-Z
+                    (c >= 97 && c <= 122) ||  // a-z
+                    (c >= 48 && c <= 57) ||   // 0-9
+                    c === 43 || c === 47 || c === 61; // + / =
+      if (!allowed) return null;
+    }
+
+    if (hasWhitespace) s = s.replace(/\s+/g, '');
+    if (s.length < 4 || s.length % 4 !== 0) return null;
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(s)) return null;
+    return s;
+  }
+
+  function base64ToBytes(b64) {
+    var bin = atob(b64);              // throws on malformed input; callers catch
+    var bytes = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return bytes;
+  }
+
+  function startsWithBytes(bytes, sig) {
+    if (bytes.length < sig.length) return false;
+    for (var i = 0; i < sig.length; i++) {
+      if (bytes[i] !== sig[i]) return false;
+    }
+    return true;
+  }
+
+  /**
+   * A Latin-1 view of the first and last 64 KB. ZIP/OOXML entry names live in
+   * the local headers near the start and in the central directory at the end,
+   * so sampling both ends is enough to tell xlsx from docx without parsing ZIP.
+   */
+  function sampleLatin1(bytes) {
+    var cap = 65536;
+    var head = bytes.subarray(0, Math.min(bytes.length, cap));
+    var tail = bytes.length > cap ? bytes.subarray(Math.max(cap, bytes.length - cap)) : null;
+    var s = '';
+    for (var i = 0; i < head.length; i++) s += String.fromCharCode(head[i]);
+    if (tail) for (var j = 0; j < tail.length; j++) s += String.fromCharCode(tail[j]);
+    return s;
+  }
+
+  function decodeTextSample(bytes, limit) {
+    try {
+      return new TextDecoder('utf-8', { fatal: false })
+        .decode(bytes.subarray(0, Math.min(bytes.length, limit || 8192)));
+    } catch (e) {
+      return '';
+    }
+  }
+
+  /** True when the decoded bytes parse as JSON (size permitting). */
+  function looksLikeJson(bytes) {
+    if (bytes.length <= 2 * 1024 * 1024) {
+      try {
+        JSON.parse(decodeTextSample(bytes, bytes.length));
+        return true;
+      } catch (e) {
+        return false;
+      }
+    }
+    // Too large to parse here: require an opener as the first non-space byte
+    // and the matching closer as the last one.
+    var text = decodeTextSample(bytes, 65536).replace(/^﻿/, '').replace(/^\s+/, '');
+    var open = text.charAt(0);
+    var i = bytes.length - 1;
+    while (i >= 0 && (bytes[i] === 32 || bytes[i] === 9 || bytes[i] === 10 || bytes[i] === 13)) i--;
+    var close = i >= 0 ? String.fromCharCode(bytes[i]) : '';
+    return (open === '{' && close === '}') || (open === '[' && close === ']');
+  }
+
+  /**
+   * Identify the decoded bytes from their signature, then from their content.
+   * `ext` is '' when nothing is recognizable, letting the caller fall back to
+   * the extension implied by the tool call.
+   *
+   * `strong` marks a real file signature (magic number / ZIP package type).
+   * Text heuristics — a commas-in-the-first-line CSV guess, an XML-ish `<`,
+   * a ZIP container with no recognizable entry — are weak: a format declared
+   * by the tool call must be allowed to override them.
+   */
+  function sniffBytes(bytes) {
+    if (!bytes.length) return { ext: '', label: '', mime: '', strong: false };
+
+    if (startsWithBytes(bytes, [0x25, 0x50, 0x44, 0x46]))
+      return { ext: 'pdf', label: 'PDF document', mime: 'application/pdf', strong: true };
+    if (startsWithBytes(bytes, [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]))
+      return { ext: 'png', label: 'PNG image', mime: 'image/png', strong: true };
+    if (startsWithBytes(bytes, [0xFF, 0xD8, 0xFF]))
+      return { ext: 'jpg', label: 'JPEG image', mime: 'image/jpeg', strong: true };
+    if (startsWithBytes(bytes, [0x47, 0x49, 0x46, 0x38]))
+      return { ext: 'gif', label: 'GIF image', mime: 'image/gif', strong: true };
+    // "BM" alone is too weak a signature (a CSV can start with those letters);
+    // require the reserved DWORD at offset 6 to be zero as well.
+    if (startsWithBytes(bytes, [0x42, 0x4D]) && bytes.length > 14 &&
+        bytes[6] === 0 && bytes[7] === 0 && bytes[8] === 0 && bytes[9] === 0)
+      return { ext: 'bmp', label: 'BMP image', mime: 'image/bmp', strong: true };
+    if (startsWithBytes(bytes, [0x49, 0x49, 0x2A, 0x00]) || startsWithBytes(bytes, [0x4D, 0x4D, 0x00, 0x2A]))
+      return { ext: 'tif', label: 'TIFF image', mime: 'image/tiff', strong: true };
+    if (startsWithBytes(bytes, [0x52, 0x49, 0x46, 0x46]) && bytes.length > 11 &&
+        bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50)
+      return { ext: 'webp', label: 'WebP image', mime: 'image/webp', strong: true };
+
+    if (startsWithBytes(bytes, [0x50, 0x4B, 0x03, 0x04]) ||
+        startsWithBytes(bytes, [0x50, 0x4B, 0x05, 0x06]) ||
+        startsWithBytes(bytes, [0x50, 0x4B, 0x07, 0x08])) {
+      var head = sampleLatin1(bytes);
+
+      // OOXML variants share the PK signature. Distinguish them by entry name
+      // and [Content_Types].xml instead of assuming every xl/ package is an
+      // xlsx: XLSB stores xl/workbook.bin, and macro/template workbooks have
+      // distinct content types.
+      if (head.indexOf('xl/workbook.bin') !== -1 ||
+          head.indexOf('vnd.ms-excel.sheet.binary.macroEnabled.main') !== -1)
+        return { ext: 'xlsb', label: 'Excel binary workbook', mime: MIME_BY_EXT.xlsb, strong: true };
+      if (head.indexOf('xl/workbook.xml') !== -1) {
+        if (head.indexOf('vnd.ms-excel.template.macroEnabled.main') !== -1)
+          return { ext: 'xltm', label: 'Excel macro-enabled template', mime: MIME_BY_EXT.xltm, strong: true };
+        if (head.indexOf('openxmlformats-officedocument.spreadsheetml.template.main') !== -1)
+          return { ext: 'xltx', label: 'Excel template', mime: MIME_BY_EXT.xltx, strong: true };
+        if (head.indexOf('vnd.ms-excel.sheet.macroEnabled.main') !== -1)
+          return { ext: 'xlsm', label: 'Excel macro-enabled workbook', mime: MIME_BY_EXT.xlsm, strong: true };
+        return { ext: 'xlsx', label: 'Excel workbook', mime: MIME_BY_EXT.xlsx, strong: true };
+      }
+      if (head.indexOf('word/document') !== -1)
+        return { ext: 'docx', label: 'Word document', mime: MIME_BY_EXT.docx, strong: true };
+      if (head.indexOf('ppt/presentation') !== -1)
+        return { ext: 'pptx', label: 'PowerPoint presentation', mime: MIME_BY_EXT.pptx, strong: true };
+
+      // The ODF mimetype entry is stored first and uncompressed. Test the
+      // "-template" types before the plain ones: the plain string is a prefix
+      // of the template string ("...spreadsheet" matches "...spreadsheet-template").
+      if (head.indexOf('application/vnd.oasis.opendocument.spreadsheet-template') !== -1)
+        return { ext: 'ots', label: 'OpenDocument spreadsheet template', mime: MIME_BY_EXT.ots, strong: true };
+      if (head.indexOf('application/vnd.oasis.opendocument.spreadsheet') !== -1)
+        return { ext: 'ods', label: 'OpenDocument spreadsheet', mime: MIME_BY_EXT.ods, strong: true };
+      if (head.indexOf('application/vnd.oasis.opendocument.text-template') !== -1)
+        return { ext: 'ott', label: 'OpenDocument text template', mime: MIME_BY_EXT.ott, strong: true };
+      if (head.indexOf('application/vnd.oasis.opendocument.text') !== -1)
+        return { ext: 'odt', label: 'OpenDocument text', mime: MIME_BY_EXT.odt, strong: true };
+      if (head.indexOf('application/vnd.oasis.opendocument.presentation-template') !== -1)
+        return { ext: 'otp', label: 'OpenDocument presentation template', mime: MIME_BY_EXT.otp, strong: true };
+      if (head.indexOf('application/vnd.oasis.opendocument.presentation') !== -1)
+        return { ext: 'odp', label: 'OpenDocument presentation', mime: MIME_BY_EXT.odp, strong: true };
+      if (head.indexOf('application/epub+zip') !== -1)
+        return { ext: 'epub', label: 'EPUB book', mime: MIME_BY_EXT.epub, strong: true };
+      // Unknown ZIP contents: weak, so a declared format (XPS, for example,
+      // which is also a ZIP package) can still win.
+      return { ext: 'zip', label: 'ZIP archive', mime: 'application/zip', strong: false };
+    }
+    if (startsWithBytes(bytes, [0xD0, 0xCF, 0x11, 0xE0]))
+      return { ext: 'xls', label: 'Excel workbook (legacy binary)', mime: MIME_BY_EXT.xls, strong: true };
+
+    // --- text formats (all weak: the declared extension outranks them) ---
+    var sample = decodeTextSample(bytes, 8192);
+    var bad = 0;
+    for (var i = 0; i < sample.length; i++) {
+      var c = sample.charCodeAt(i);
+      if (c === 0) { bad = sample.length; break; }
+      if (c < 9 || (c > 13 && c < 32) || c === 0xFFFD) bad++;
+    }
+    if (!sample.length || bad > Math.max(1, sample.length / 100))
+      return { ext: '', label: '', mime: '', strong: false };
+
+    var first = sample.replace(/^﻿/, '').replace(/^[\s]+/, '');
+    if (/^\{\\rtf/i.test(first))
+      return { ext: 'rtf', label: 'RTF document', mime: MIME_BY_EXT.rtf, strong: false };
+    if (first.charAt(0) === '<') {
+      if (/<svg[\s>]/i.test(first.slice(0, 2048)))
+        return { ext: 'svg', label: 'SVG image', mime: 'image/svg+xml', strong: false };
+      if (/^<!doctype html/i.test(first) || /^<html[\s>]/i.test(first))
+        return { ext: 'html', label: 'HTML document', mime: 'text/html', strong: false };
+      return { ext: 'xml', label: 'XML document', mime: 'application/xml', strong: false };
+    }
+    // A leading '{' or '[' alone is not JSON: RTF and plain logs also start
+    // with them. Only a successful parse (or a matching opener/closer pair for
+    // very large payloads) counts.
+    if ((first.charAt(0) === '{' || first.charAt(0) === '[') && looksLikeJson(bytes))
+      return { ext: 'json', label: 'JSON document', mime: 'application/json', strong: false };
+
+    var firstLine = first.split(/\r?\n/)[0];
+    if (firstLine.indexOf(',') !== -1 || firstLine.indexOf('\t') !== -1 || firstLine.indexOf(';') !== -1)
+      return { ext: 'csv', label: 'CSV text', mime: 'text/csv', strong: false };
+    return { ext: 'txt', label: 'Text file', mime: 'text/plain', strong: false };
+  }
+
+  function normalizeExtension(value) {
+    if (!value) return '';
+    return String(value).trim().toLowerCase().replace(/^\./, '').replace(/[^a-z0-9]/g, '');
+  }
+
+  // Server format names whose canonical file extension differs.
+  var FORMAT_EXT_ALIASES = {
+    markdown: 'md',
+    jpeg: 'jpg'
+  };
+
+  function normalizeDeclaredFormat(value) {
+    var ext = normalizeExtension(value);
+    return FORMAT_EXT_ALIASES[ext] || ext;
+  }
+
+  /** The extension of a file name, when it has a plausible one. */
+  function extensionOf(name) {
+    var s = sanitizeFileName(name || '');
+    var dot = s.lastIndexOf('.');
+    if (dot <= 0 || dot === s.length - 1) return '';
+    var ext = s.slice(dot + 1);
+    return /^[A-Za-z0-9]{1,12}$/.test(ext) ? ext.toLowerCase() : '';
+  }
+
+  /** The extension the tool call itself promises, independent of the bytes. */
+  function declaredExtension(toolName, args, baseName) {
+    if (toolName === 'convert') return normalizeDeclaredFormat(args && args.format);
+    // download_file returns exactly the bytes that were uploaded, so the name
+    // the user uploaded under is authoritative. Byte sniffing cannot recover
+    // it for a non-UTF-8 text file (its bytes do not look like text).
+    if (toolName === 'download_file') return extensionOf(baseName);
+    return '';
+  }
+
+  /**
+   * The base name the result should take. Preference order:
+   *   1. a file the user actually picked for a *b64string parameter;
+   *   2. for download_file, the name upload_file was given for that uuid;
+   *   3. a neutral name derived from the tool.
+   */
+  function sourceNameFor(toolName, args) {
+    if (toolName === 'download_file') {
+      var uuid = String((args && args.file_uuid) || '').trim();
+      if (uuid && uploadNames[uuid]) return uploadNames[uuid];
+      return uuid ? 'downloaded-' + uuid.slice(0, 8) : 'downloaded';
+    }
+    var props = (currentTool && currentTool.inputSchema && currentTool.inputSchema.properties) || {};
+    for (var p in props) {
+      if (Object.prototype.hasOwnProperty.call(props, p) && isBase64Param(p) && sourceFileNames[p]) {
+        return sourceFileNames[p];
+      }
+    }
+    return toolName.indexOf('convert') === 0 ? 'converted' : 'output';
+  }
+
+  function sanitizeFileName(name) {
+    var s = String(name || '')
+      .replace(/^.*[\\/]/, '')             // never let a path through
+      .replace(/[\\/:*?"<>|]/g, '_')
+      .replace(/[\x00-\x1f]/g, '')
+      .trim();
+    return s || 'download.bin';
+  }
+
+  /** Swap a trailing extension for `ext`; never double it up. */
+  function ensureExtension(name, ext) {
+    var dot = name.lastIndexOf('.');
+    if (dot > 0 && dot < name.length - 1) {
+      var current = name.slice(dot + 1);
+      if (current.toLowerCase() === String(ext).toLowerCase()) return name;
+      // Replace any plausible extension (2-12 alphanumerics) rather than
+      // appending after it. Deliberately not a KNOWN_EXT allowlist: that list
+      // drifted from core/formats.py and produced "page.mhtml.txt".
+      if (/^[A-Za-z0-9]{2,12}$/.test(current)) name = name.slice(0, dot);
+    }
+    return name + '.' + ext;
+  }
+
+  /**
+   * Decide whether a tool result is downloadable file content and build
+   * everything the export panel needs. Returns null when it is not.
+   *
+   * Any tool whose result is valid Base64 qualifies — not only the tools in
+   * BASE64_OUTPUT_TOOLS — so a Base64 payload from an unrecognized tool can
+   * still be saved. `force` is the user clicking "Save output as file…": it
+   * waives the minimum-size guard that keeps short Base64-shaped strings
+   * (uuids, "true", tokens) from growing a download button on their own.
+   */
+  function buildExport(toolName, args, text, baseName, force) {
+    var known = BASE64_OUTPUT_TOOLS[toolName] === true;
+    var b64 = normalizeBase64(text);
+    if (!b64) return null;
+
+    var bytes;
+    try {
+      bytes = base64ToBytes(b64);
+    } catch (e) {
+      return null;
+    }
+
+    if (!force && !known && bytes.length < 64) return null;
+
+    var sniffed = sniffBytes(bytes);
+    var declared = declaredExtension(toolName, args, baseName);
+
+    // Weak text/container heuristics must not override the format the tool
+    // call declared: CSV-without-delimiters looks like .txt, a TSV looks like
+    // CSV, and XPS/ODS are both ZIP packages. A strong signature (the bytes
+    // themselves) does win over the declared name — except between OOXML
+    // workbook flavours, whose exact type lives in package internals that may
+    // fall outside the sampled window; there the declared format is trusted.
+    var ext;
+    if (declared && !sniffed.strong) ext = declared;
+    else if (declared && OOXML_EXTS[declared] && OOXML_EXTS[sniffed.ext]) ext = declared;
+    else ext = sniffed.ext || declared || 'bin';
+    if (!ext) ext = 'bin';
+
+    var sniffUsed = sniffed.ext === ext;
+    var mime = (sniffUsed && sniffed.mime) || MIME_BY_EXT[ext] || 'application/octet-stream';
+    var label = (sniffUsed && sniffed.label) ||
+      (declared && ext === declared ? declared.toUpperCase() + ' file' :
+        (sniffed.label || 'Binary file'));
+    // baseName is resolved while the form still belongs to this call; only fall
+    // back to the live form state if a caller omitted it.
+    var suggestedName = ensureExtension(
+      sanitizeFileName(baseName || sourceNameFor(toolName, args)), ext);
+
+    return {
+      bytes: bytes,
+      base64Chars: b64.length,
+      ext: ext,
+      mime: mime,
+      label: label,
+      suggestedName: suggestedName
+    };
+  }
+
+  function exportSummary(exp) {
+    return 'Base64 file content detected (' + exp.label + ').\n' +
+      'Decoded size: ' + formatBytes(exp.bytes.length) + '\n' +
+      'Base64 length: ' + exp.base64Chars + ' characters\n\n' +
+      'The raw Base64 is not printed here — it can be many megabytes and would ' +
+      'freeze the page. Use the Download button below to save it as:\n' +
+      '    ' + exp.suggestedName;
+  }
+
+  function showExport(exp) {
+    lastExport = exp;
+    $('exportName').value = exp.suggestedName;
+    $('exportMeta').innerHTML =
+      '<span class="badge">' + escapeHtml(exp.ext.toUpperCase()) + '</span>' +
+      escapeHtml(exp.label) + ' · ' + formatBytes(exp.bytes.length) + ' decoded · ' +
+      exp.base64Chars + ' Base64 characters';
+    $('exportPanel').hidden = false;
+  }
+
+  function hideExport() {
+    lastExport = null;
+    $('exportPanel').hidden = true;
+    $('exportMeta').textContent = '';
+  }
+
+  function downloadExport() {
+    if (!lastExport) return;
+    var name = sanitizeFileName($('exportName').value.trim() || lastExport.suggestedName);
+    var blob = new Blob([lastExport.bytes], { type: lastExport.mime || 'application/octet-stream' });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(function () { URL.revokeObjectURL(url); }, 4000);
+  }
+
+  /**
+   * Turn the form into the arguments object.
+   *
+   * Rules: omitted when blank (so the server default applies), except that a
+   * blank REQUIRED parameter is an error — reported before the request rather
+   * than as an opaque server-side failure.
+   */
+  function buildArgs() {
+    var schema = (currentTool && currentTool.inputSchema) || {};
+    var props = schema.properties || {};
+    var required = schema.required || [];
+    var args = {};
+    var missing = [];
+
+    Object.keys(props).forEach(function (name) {
+      var spec = props[name];
+      var raw = values[name];
+
+      if (spec.type === 'boolean') {
+        if (raw === '' || raw === undefined) return;
+        args[name] = raw === 'true';
+        return;
+      }
+
+      if (spec.type === 'integer' || spec.type === 'number') {
+        if (raw === '' || raw === undefined) return;
+        var n = Number(raw);
+        if (!isFinite(n)) throw new Error('Parameter ' + name + ' expects a number, got "' + raw + '"');
+        args[name] = spec.type === 'integer' ? Math.trunc(n) : n;
+        return;
+      }
+
+      if (raw === '' || raw === undefined) {
+        if (required.indexOf(name) !== -1) missing.push(name);
+        return;
+      }
+      args[name] = raw;
+    });
+
+    if (missing.length) {
+      throw new Error('Missing required parameters: ' + missing.join(', ') +
+        (missing.some(isBase64Param) ? ' (use the "Choose file…" button for these, or paste base64 directly)' : ''));
+    }
+    return args;
+  }
+
+  function updatePreview() {
+    var el = $('preview');
+    try {
+      var args = buildArgs();
+      var text = JSON.stringify(args, null, 2);
+      el.className = 'muted';
+      el.textContent = text === '{}' ? '{} (no parameters)' : text;
+    } catch (e) {
+      el.className = 'placeholder';
+      el.textContent = '(cannot call yet) ' + e.message;
+    }
+  }
+
+  /* ------------------------------------------------------------------ *
+   * UI
+   * ------------------------------------------------------------------ */
+
+  var client = null;
+  var tools = [];
+  // Raw text of the last successful call plus the context it was produced
+  // with, so "Save output as file…" can convert it even after the Output panel
+  // shows the export summary instead of the Base64.
+  var lastResult = null;
+
+  function saveOutputAsFile() {
+    if (!lastResult) return;
+    var exp = buildExport(lastResult.toolName, lastResult.args, lastResult.text,
+      lastResult.baseName, true);
+    if (!exp) {
+      showStatus('err', '<b>Not Base64 file content.</b> ' +
+        '<div class="detail">The last output cannot be decoded as Base64, so ' +
+        'there is no file to save.</div>');
+      return;
+    }
+    showExport(exp);
+    $('exportPanel').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+
+  function renderTools(list) {
+    var box = $('tools');
+    box.innerHTML = '';
+    list.forEach(function (tool) {
+      var div = document.createElement('div');
+      div.className = 'tool';
+      div.dataset.name = tool.name;
+      // textContent, not innerHTML: tool names/descriptions come from the
+      // server and must never be able to inject markup into this page.
+      var name = document.createElement('div');
+      name.className = 'n';
+      name.textContent = tool.name;
+      var desc = document.createElement('div');
+      desc.className = 'd';
+      desc.textContent = (tool.description || '').split(/\r?\n/)[0].slice(0, 160);
+      div.appendChild(name);
+      div.appendChild(desc);
+      div.onclick = function () { selectTool(tool.name); };
+      box.appendChild(div);
+    });
+  }
+
+  function selectTool(name) {
+    $('tool').value = name;
+    var tool = null;
+    for (var i = 0; i < tools.length; i++) { if (tools[i].name === name) { tool = tools[i]; break; } }
+    if (!tool) return;
+
+    var nodes = $('tools').children;
+    for (var j = 0; j < nodes.length; j++) {
+      nodes[j].className = nodes[j].dataset.name === name ? 'tool sel' : 'tool';
+    }
+    renderForm(tool);
+  }
+
+  function connect() {
+    var url = $('url').value.trim();
+    if (!url) { showStatus('err', 'Please enter an MCP endpoint URL.'); return; }
+
+    $('connect').disabled = true;
+    $('toolsPanel').hidden = true;
+    $('callPanel').hidden = true;
+    $('filesPanel').hidden = true;
+    hideExport();
+    lastResult = null;
+    $('saveOutput').disabled = true;
+    showStatus('', 'Connecting …');
+    showOutput('—');
+
+    if (client) { client.close(); client = null; }
+    client = new McpHttpClient(url);
+    // Kept in memory only (never localStorage): the key is a credential.
+    client.apiKey = $('apiKey').value.trim() || null;
+
+    client.connect().then(function (init) {
+      var server = (init && init.serverInfo) || {};
+
+      // The handshake can "succeed" while the session id stayed invisible: the
+      // server sent the header but did not expose it to JavaScript. Catch that
+      // here, where it is diagnosable, rather than on the next request.
+      if (!client.sessionId) {
+        throw new Error('CORS-EXPOSE');
+      }
+
+      return client.listTools().then(function (list) {
+        tools = list;
+        var html = '<b>Connected.</b> ' + escapeHtml(server.name || '(unnamed)') +
+          ' ' + escapeHtml(server.version || '') +
+          ' · Protocol ' + escapeHtml(init.protocolVersion || '?') +
+          ' · session ' + escapeHtml(client.sessionId.slice(0, 12)) + '…' +
+          '<div class="detail">' + list.length + ' tools total</div>';
+        showStatus('ok', html);
+        renderTools(list);
+        $('filesPanel').hidden = false;
+        refreshFiles();
+
+        var sel = $('tool');
+        sel.innerHTML = '';
+        list.forEach(function (t) {
+          var o = document.createElement('option');
+          o.value = t.name;
+          o.textContent = t.name;
+          sel.appendChild(o);
+        });
+        sel.onchange = function () { selectTool(sel.value); };
+
+        $('toolsPanel').hidden = false;
+        $('callPanel').hidden = false;
+        if (list.length) selectTool(list[0].name);
+      });
+    }).catch(function (err) {
+      var msg = err && err.message ? err.message : String(err);
+
+      if (msg === 'CORS-EXPOSE') {
+        showStatus('err',
+          '<b>Handshake succeeded, but the session id is unreadable.</b>' +
+          '<div class="detail">The server did not send <code>Access-Control-Expose-Headers: mcp-session-id</code>, ' +
+          'so the <code>mcp-session-id</code> response header is invisible to JavaScript. ' +
+          'The connection looks fine, but the next request will fail. Add that response header on the server.</div>');
+        return;
+      }
+
+      diagnose(client.url).then(function (verdict) {
+        if (verdict === 'cors') {
+          showStatus('err',
+            '<b>Blocked by CORS.</b>' +
+            '<div class="detail">' +
+            'The server responded (the <code>no-cors</code> probe got an answer) but sent no ' +
+            'cross-origin response headers, so the browser discarded the result. ' +
+            'This page\'s POST is not a "simple" request, so the browser sends an <code>OPTIONS</code> ' +
+            'preflight first, and this endpoint answers <code>OPTIONS</code> with <b>405</b>; once the preflight fails, ' +
+            'the real request is never sent.' +
+            '<br><br>Original error: <code>' + escapeHtml(msg) + '</code>' +
+            '<br><br>Three options: (1) enable CORS on the server (see the comment at the top of this file); ' +
+            '(2) serve this page same-origin with the endpoint; ' +
+            '(3) use <code>node scripts/mcp_client.js</code> — the command line is not subject to CORS.' +
+            '</div>');
+        } else {
+          showStatus('err',
+            '<b>Cannot reach this address.</b>' +
+            '<div class="detail">The server did not respond (the <code>no-cors</code> probe failed too), ' +
+            'so this is not a CORS problem — the address is wrong, the service is down, or the network is unreachable.' +
+            '<br><br>Original error: <code>' + escapeHtml(msg) + '</code></div>');
+        }
+      });
+    }).then(function () {
+      $('connect').disabled = false;
+    });
+  }
+
+  function call() {
+    if (!client || !client.sessionId) { showStatus('err', 'Please connect first.'); return; }
+    if (!currentTool) { showStatus('err', 'Please select a method first.'); return; }
+
+    var args;
+    try {
+      args = buildArgs();
+    } catch (e) {
+      showStatus('err', 'Incomplete parameters: <code>' + escapeHtml(e.message) + '</code>');
+      return;
+    }
+
+    var name = currentTool.name;
+    // Resolve the output base name now, while this tool's form state (a picked
+    // source file, upload uuid) still describes the call being made.
+    var exportBaseName = sourceNameFor(name, args);
+    $('call').disabled = true;
+    hideExport();
+    lastResult = null;
+    $('saveOutput').disabled = true;
+    showOutput('Calling ' + name + ' … (cloud processing may take tens of seconds)');
+    showStatus('', '<b>Calling …</b> ' + escapeHtml(name));
+
+    client.callTool(name, args).then(function (result) {
+      var blocks = (result && result.content) || [];
+      var parts = blocks.map(function (block) {
+        if (block.type === 'text') return block.text;
+        return '[' + block.type + '] ' + JSON.stringify(block);
+      });
+      var body = parts.length ? parts.join('\n') : '(no content)';
+      var isError = !!(result && result.isError);
+
+      // Remember upload_file's uuid -> name so a later download_file of that
+      // uuid can be saved under the original name instead of a generic one.
+      if (!isError && name === 'upload_file') {
+        var uuid = body.trim();
+        if (uuid && args.file_name) uploadNames[uuid] = args.file_name;
+      }
+
+      lastResult = isError
+        ? null
+        : { toolName: name, args: args, text: body, baseName: exportBaseName };
+      $('saveOutput').disabled = !lastResult;
+
+      var exp = isError ? null : buildExport(name, args, body, exportBaseName);
+      if (exp) {
+        showExport(exp);
+        showOutput(exportSummary(exp));
+      } else {
+        hideExport();
+        showOutput(isError ? 'Tool error:\n' + body : body);
+      }
+      showStatus(isError ? 'err' : 'ok',
+        (isError ? '<b>Tool returned an error</b>' : '<b>Call succeeded</b>') +
+        ' <code>' + escapeHtml(name) + '</code>' +
+        (exp ? ' · binary output ready to download' : ''));
+    }).catch(function (err) {
+      lastResult = null;
+      $('saveOutput').disabled = true;
+      showOutput('error: ' + (err && err.message ? err.message : String(err)));
+      showStatus('err', '<b>Call failed</b> <code>' + escapeHtml(name) + '</code>');
+    }).then(function () {
+      $('call').disabled = false;
+    });
+  }
+
+  /* ------------------------------------------------------------------ *
+   * Stored-file manager
+   * ------------------------------------------------------------------ */
+
+  function resultText(result) {
+    var blocks = (result && result.content) || [];
+    var parts = blocks.map(function (block) {
+      return block.type === 'text' ? block.text : '[' + block.type + '] ' + JSON.stringify(block);
+    });
+    var text = parts.length ? parts.join('\n') : '';
+    if (result && result.isError) throw new Error(text || 'Tool returned an error');
+    return text;
+  }
+
+  function formatBytes(n) {
+    if (n == null) return 'size unknown';
+    if (n < 1024) return n + ' B';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+    return (n / (1024 * 1024)).toFixed(1) + ' MB';
+  }
+
+  function renderStoredFiles(files) {
+    var host = $('filesList');
+    host.textContent = '';
+    if (!files || !files.length) {
+      host.textContent = 'No stored files.';
+      return;
+    }
+    files.forEach(function (f) {
+      var row = document.createElement('div');
+      row.style.cssText = 'display:flex;align-items:center;gap:8px;padding:6px 0;' +
+        'border-bottom:1px solid rgba(127,127,127,.2)';
+      var info = document.createElement('div');
+      info.style.cssText = 'flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
+      var name = f.original_name || f.name || f.file_uuid;
+      var expires = f.expires_at ? ' · expires ' + new Date(f.expires_at * 1000).toLocaleString() : '';
+      info.textContent = name + ' · ' + formatBytes(f.size_bytes) + ' · ' + (f.source || '?') + expires;
+      info.title = f.file_uuid;
+      var link = document.createElement('button');
+      link.className = 'ghost';
+      link.textContent = 'Link';
+      link.onclick = function () { openStoredLink(f.file_uuid); };
+      var del = document.createElement('button');
+      del.className = 'ghost';
+      del.textContent = 'Delete';
+      del.onclick = function () { deleteStoredFile(f.file_uuid, name); };
+      row.appendChild(info);
+      row.appendChild(link);
+      row.appendChild(del);
+      host.appendChild(row);
+    });
+  }
+
+  function refreshFiles() {
+    if (!client || !client.sessionId) return;
+    $('refreshFiles').disabled = true;
+    client.callTool('list_files', { limit: 100, offset: 0 }).then(function (result) {
+      var data = JSON.parse(resultText(result) || '{}');
+      renderStoredFiles(data.files || []);
+    }).catch(function (err) {
+      $('filesList').textContent = 'Could not list files: ' + (err && err.message ? err.message : String(err));
+    }).then(function () {
+      $('refreshFiles').disabled = false;
+    });
+  }
+
+  function openStoredLink(fileUuid) {
+    client.callTool('get_download_link', { file_uuid: fileUuid }).then(function (result) {
+      var data = JSON.parse(resultText(result) || '{}');
+      if (!data.url) throw new Error('The server returned no download URL.');
+      window.open(data.url, '_blank', 'noopener');
+    }).catch(function (err) {
+      showStatus('err', '<b>Could not create a download link.</b> ' +
+        escapeHtml(err && err.message ? err.message : String(err)));
+    });
+  }
+
+  function deleteStoredFile(fileUuid, name) {
+    if (!window.confirm('Delete "' + name + '" from cloud storage? This cannot be undone.')) return;
+    client.callTool('delete_file', { file_uuid: fileUuid, confirm: true }).then(function (result) {
+      resultText(result);
+      showStatus('ok', '<b>Deleted.</b> <code>' + escapeHtml(fileUuid) + '</code>');
+      refreshFiles();
+    }).catch(function (err) {
+      showStatus('err', '<b>Delete failed.</b> ' +
+        escapeHtml(err && err.message ? err.message : String(err)));
+    });
+  }
+
+  $('connect').onclick = connect;
+  $('refreshFiles').onclick = refreshFiles;
+  $('call').onclick = call;
+  $('reset').onclick = function () { if (currentTool) renderForm(currentTool); };
+  $('url').onkeydown = function (e) { if (e.key === 'Enter') connect(); };
+  $('download').onclick = downloadExport;
+  $('saveOutput').onclick = saveOutputAsFile;
+  $('exportName').onkeydown = function (e) { if (e.key === 'Enter') downloadExport(); };
+
+  // Favicon: serialize the in-page brand mark so the tab shows the same icon
+  // without shipping a second copy of the artwork or an external file.
+  (function () {
+    var svg = $('brandIcon');
+    if (!svg) return;
+    try {
+      var data = 'data:image/svg+xml;charset=utf-8,' +
+        encodeURIComponent(new XMLSerializer().serializeToString(svg));
+      var link = document.createElement('link');
+      link.rel = 'icon';
+      link.type = 'image/svg+xml';
+      link.href = data;
+      document.head.appendChild(link);
+    } catch (e) {
+      // A missing favicon must never break the page.
+    }
+  }());
+
+  // ?url=... pre-fills the endpoint, handy for a local container.
+  try {
+    $('url').value = new URLSearchParams(location.search).get('url') || defaultUrl();
+  } catch (e) {
+    $('url').value = defaultUrl();
+  }
+
+  window.addEventListener('beforeunload', function () { if (client) client.close(); });
+}());
+</script>
+
+<!--
+  ================== HOSTING THIS PAGE SOMEWHERE ELSE ==================
+
+  Serving it from /cells/mcp/client is the only option that needs no server changes and
+  no CORS at all. If you must host it off-origin — GitHub Pages, an internal
+  portal, a file:// double-click — then the server has to opt in, because the
+  page will be cross-origin and the browser will block it as described above.
+
+  In mcp_server.py, at the point where the Starlette app is built (the module
+  already imports from starlette, so no new dependency is needed):
+
+      from starlette.middleware.cors import CORSMiddleware
+
+      app.add_middleware(
+          CORSMiddleware,
+          allow_origins=["https://your-host"],   # NOT "*" — see caution 1
+          allow_methods=["POST", "GET", "DELETE", "OPTIONS"],
+          allow_headers=["content-type", "accept", "mcp-session-id"],
+          expose_headers=["mcp-session-id"],     # ← the one that is easy to miss
+      )
+
+  Three cautions before turning this on for production:
+
+  1. `allow_origins=["*"]` on a public, anonymous endpoint lets ANY website on
+     the internet call this MCP server from a visitor's browser. The endpoint
+     has no auth, so that is not a privilege escalation today — but it does mean
+     anyone's web page can drive your Cells Cloud quota. Prefer an explicit
+     origin allowlist.
+  2. `expose_headers` is not optional. Without it JavaScript cannot READ the
+     mcp-session-id response header, so the handshake looks fine and then every
+     subsequent request fails for no visible reason. The page detects this case
+     specifically and says so rather than looking hung.
+  3. Preflight must actually reach the MCP app. The 405 above comes back from
+     the deployed stack (nginx/1.19.9 fronts it), so if CORS is enabled in the
+     app but nginx still answers OPTIONS itself, the preflight keeps failing.
+     Check the Ingress/nginx layer too.
+
+  And note that hosting this page publicly does not make it usable by the
+  public: it would still need the server-side CORS change, at which point
+  anyone's web page can drive your quota. scripts/mcp_client.js drives the
+  same endpoint from the command line, where CORS does not apply at all.
+  ====================================================================
+-->
+</body>
+</html>

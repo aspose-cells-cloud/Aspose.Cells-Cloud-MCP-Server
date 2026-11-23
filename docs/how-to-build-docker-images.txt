@@ -33,10 +33,19 @@ python -m pip download -r requirements.txt `
 # watchfiles, websockets and pywin32).
 #
 # Sanity check BEFORE building — this reproduces exactly what the Dockerfile
-# does at the pip install step, so a failure here means the build will fail too:
+# does at the pip install step, so a failure here means the build will fail too.
+# ALWAYS run it. This has already blocked the build twice: a staging run left
+# fastmcp's entire dependency tree (~46 wheels: aiofile, mcp, pydantic, ...) in
+# ./packages/ but not fastmcp itself, so the error reappeared at docker build
+# time instead of here. Confirm fastmcp is actually staged before building:
+#   dir packages\fastmcp-3.2.4-py3-none-any.whl
 python -m pip download --no-index --find-links=packages -r requirements.txt `
   --platform win_amd64 --python-version 3.12 --only-binary=:all: `
   -d $env:TEMP\verify-wheels --no-cache-dir
+# Expect: "Successfully downloaded fastmcp asposecellscloud ...". Any "Could not
+# find a version that satisfies the requirement <name>" means that wheel is
+# missing from ./packages/ — re-run step 1 (it is additive, so it will fill the
+# gaps) rather than building.
 
 # ---------------------------------------------------------------------------
 # 2. Add the Python installer
@@ -66,7 +75,9 @@ docker build -t docker.registry.svc.k8s.dynabic.com/cells/aspose-cells-cloud-mcp
 # NEVER paste real client id/secret into a file or history — they are rotated in
 # Aspose Cloud. In PowerShell, e.g.:
 #   $env:ASPOSE_CLOUD_CLIENT_ID='<CLIENT_ID>'; $env:ASPOSE_CLOUD_CLIENT_SECRET='<CLIENT_SECRET>'
-# HTTP endpoints are served anonymously (no bearer auth token).
+# HTTP endpoints are anonymous by default. For a shared/network-reachable
+# container set MCP_AUTH_MODE=apikey and MCP_API_KEY_HASHES (SHA-256 digests);
+# never pass a raw API key on the command line or commit it.
 # MCP_STATE_DIR holds registry.db; without it the handle map lands in the
 # container's user profile and every file_uuid is lost when the container goes.
 

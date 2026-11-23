@@ -19,3 +19,14 @@ linux-packages/
 packages/
 temp_fix/
 temp_yaml/
+.coverage
+coverage.xml
+htmlcov/
+# Local state DB created when MCP_STATE_DIR is unset and cwd is the repo root;
+# it is per-deployment runtime state, never source.
+/registry.db
+# Credential / kubeconfig files must never be committed.
+*.kubeconfig
+*.secret
+/configuration/config-prod
+/configuration/config-qa

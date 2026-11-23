@@ -1,25 +1,70 @@
+"""
+<copyright company="Aspose" file="mcp_server.py">
+  Copyright (c) 2026 Aspose.Cells Cloud
+</copyright>
+<summary>
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
+
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
+
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
+</summary>
+"""
+
 import logging
 import os
+import re
+from pathlib import Path
 
 from fastmcp import FastMCP
-from starlette.responses import JSONResponse
+from mcp.types import ToolAnnotations
+from starlette.background import BackgroundTask
+from starlette.middleware import Middleware
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 
+import core.auth
+import core.batch
 import core.convert
-import core.io
-import core.formats
 import core.edit
+import core.files
+import core.formats
+import core.handles
+import core.io
 import core.management
+import core.observability
+import core.read
+import core.storage
 
 mcp = FastMCP('Aspose.Cells Cloud MCP Server')
+# Counters for every tool call; rendered by /cells/mcp/metrics. Added once at
+# import time so both run_server() and embedded ASGI hosts are instrumented.
+mcp.add_middleware(core.observability.ToolMetricsMiddleware())
 
-# Single source of truth for the server version (used by /version and tests).
-__version__ = "26.10"
+# Single source of truth for the server version (used by /cells/mcp/version and tests).
+__version__ = "26.11.1"
+
+# Read-only tools advertise the MCP hint so clients can tell discovery/download
+# from the editing tools (which keep the spec defaults: not read-only, open-world).
+_READ_ONLY = ToolAnnotations(readOnlyHint=True)
+
 
 def _mask_secret(value: str | None) -> str:
     """Return a masked view of a credential for safe logging (never log the raw value)."""
     if not value:
         return '<unset>'
-    if len(value) <= 4:
+    if len(value) <= 8:
         return '****'
     return f"{value[:2]}****{value[-2:]}"
 
@@ -29,68 +74,24 @@ def _setup_logging():
     logging.basicConfig(level=getattr(logging, level, logging.INFO), format='%(asctime)s - %(levelname)s - %(message)s')
     return logging.getLogger('mcp')
 
-
-# ---------------------------------------------------------------------------
-# CORS
-# ---------------------------------------------------------------------------
-
-def _cors_origins() -> list[str]:
-    """
-    Comma-separated list from MCP_CORS_ORIGINS, e.g.
-        MCP_CORS_ORIGINS=https://products.aspose.cloud,http://localhost:8000
-    Never use ["*"]: this endpoint is anonymous, and a wildcard lets any
-    website on the internet spend your Aspose Cloud quota from a visitor's
-    browser.
-    """
-    raw = (os.getenv('MCP_CORS_ORIGINS') or '').strip()
-    if raw:
-        return [o.strip() for o in raw.split(',') if o.strip()]
-    return [
-        'https://products.aspose.cloud',
-        'http://localhost:8000',
-        'http://127.0.0.1:8000',
-    ]
-
-
-def _normalize_path(p: str) -> str:
-    """Starlette requires routed paths to start with '/'."""
-    p = (p or '/mcp').strip()
-    if not p.startswith('/'):
-        p = '/' + p
-    return p
-
-
-def _wrap_cors(app):
-    """Wrap an ASGI app with the shared CORS policy."""
-    from starlette.middleware.cors import CORSMiddleware
-    return CORSMiddleware(
-        app,
-        allow_origins=_cors_origins(),
-        allow_methods=['POST', 'GET', 'DELETE', 'OPTIONS'],
-        allow_headers=[
-            'content-type', 'accept',
-            'mcp-session-id', 'mcp-protocol-version',
-            'authorization',
-        ],
-        expose_headers=['mcp-session-id'],
-        allow_credentials=False,
-        max_age=86400,
-    )
+_TOOLS_REGISTERED = False
 
 
 def register_tools() -> None:
+    """Register every tool exactly once (import time, and idempotently at startup).
 
-    @mcp.tool(description="### Get Supported File Load/Import Formats\n"
-        "Use this tool to query the list of all source file formats that Aspose.Cells can read (load).\n"
-        "Call this tool when a user wants to upload or process a **non-standard Excel file** (e.g., .csv, .json, .xml, .ods, .txt) and you need to verify if the system can parse it.\n\n"
-        "### Returns:\n"
-        "- **Format Name**: The name of the format (e.g., CSV, JSON, XML, ODS, XLSX, XLS, TXT, HTML).\n"
-        "- **Extension**: The file suffix (e.g., .csv, .json).\n"
-        "- **Description**: Characteristics of loading this format (e.g., 'Data only, no formatting', 'Requires specific parser', 'Preserves formulas').\n\n"
-        "### Usage Guidelines:\n"
-        "1. Before calling `upload_file`, if the user is uploading a file with an extension other than .xlsx or .xls, use this tool to confirm the format is recognizable.\n"
-        "2. If a user asks 'Can you handle CSV files?', check this list and provide a confirmation.\n"
-        "3. Distinguish between 'Load Formats' (Input) and 'Save Formats' (Output). Some formats may support reading but not writing (or vice versa).")
+    FastMCP warns once per tool when the same name is registered twice, so the
+    guard lets ``run_server`` keep its defensive call without duplicate warnings when the
+    module has already registered the tools on import (which is also what makes
+    ``mcp`` usable by tooling such as ``fastmcp dev``).
+    """
+    global _TOOLS_REGISTERED
+    if _TOOLS_REGISTERED:
+        return
+
+    @mcp.tool(annotations=_READ_ONLY,
+              description="List every file format this server can read (load), with name, extension and notes. "
+                          "Check it before uploading a non-XLSX/XLS input such as CSV, JSON, XML, ODS or TXT.")
     def list_supported_load_formats():
         """
         Lists all supported load (read) formats and their metadata.
@@ -98,16 +99,9 @@ def register_tools() -> None:
         """
         return core.formats.list_supported_load_formats()
 
-    @mcp.tool(description="### Get Supported File Save/Export Formats\n"
-        "Use this tool to query the list of all file formats supported by Aspose.Cells for conversion.\n"
-        "Call this tool when a user asks to convert an Excel file to another format (e.g., 'convert to PDF', 'save as image', 'export to JSON') and you need to verify the correct file extension or availability.\n\n"
-        "### Returns:\n"
-        "- **Format Name**: The name of the format (e.g., PDF, HTML, CSV, JSON, XLSX, ODS, TXT, SVG).\n"
-        "- **Extension**: The file suffix (e.g., .pdf, .html).\n"
-        "- **Description**: A brief explanation of the format's use case (e.g., 'Suitable for printing', 'Web display', 'Programmatic access').\n\n"
-        "### 💡 Usage Guidelines:\n"
-        "1. Before calling `convert_file` or `convert_with_options`, if you are unsure what string to pass for the `target_format` parameter, use this tool to get the standard extension.\n"
-        "2. If a user requests an unsupported format, use this list to recommend the closest available alternative.")
+    @mcp.tool(annotations=_READ_ONLY,
+              description="List every output format this server can write (save/convert), with name, extension and notes. "
+                          "Check it before passing target_format, or when a requested format may be unsupported.")
     def list_supported_save_formats():
         """
         Lists all supported save formats and their metadata.
@@ -132,7 +126,7 @@ def register_tools() -> None:
          """
         return core.io.upload_file(file_content_b64string, file_name)
 
-    @mcp.tool(description="Download the file identified by the given file_uuid and return its contents as a Base64-encoded string.",)
+    @mcp.tool(annotations=_READ_ONLY, description="Download the file identified by the given file_uuid and return its contents as a Base64-encoded string.",)
     def download_file(file_uuid: str):
         """
         Download the file identified by the given file_uuid and return its contents as a Base64-encoded string.
@@ -159,7 +153,9 @@ def register_tools() -> None:
         return core.convert.save_spreadsheet_as(file_uuid,target_format)
 
     @mcp.tool(
-        description="Extract the full structure of a spreadsheet stored in Aspose Cloud Storage as a JSON document: workbook metadata, worksheets, tables (with column formulas), pivot tables, charts, and shape coordinates. Call this to inspect a workbook before editing or converting. Redundant empty nodes are omitted.")
+        annotations=_READ_ONLY,
+        description="Extract a stored workbook's full structure as JSON: worksheets, tables (with column formulas), "
+                    "pivot tables, charts and shape coordinates. Use it to inspect a workbook before editing or converting.")
     def get_structure_with_file_uuid(file_uuid: str)->str:
         """
         Structurally convert the core metadata, worksheets, tables, pivot tables, charts, shapes, and other information of an Excel workbook into a JObject type JSON object, for scenarios such as data export, API responses, and log recording.
@@ -171,7 +167,9 @@ def register_tools() -> None:
         return core.management.get_structure_with_file_uuid(file_uuid)
 
     @mcp.tool(
-        description="Extract the full structure of a spreadsheet (provided as a Base64 string) as a JSON document: workbook metadata, worksheets, tables (with column formulas), pivot tables, charts, and shape coordinates. Call this to inspect a workbook before editing or converting. Redundant empty nodes are omitted.")
+        annotations=_READ_ONLY,
+        description="Extract the full structure of a Base64 spreadsheet as JSON: worksheets, tables (with column formulas), "
+                    "pivot tables, charts and shape coordinates. Use it to inspect a workbook before editing or converting.")
     def get_spreadsheet_structure(spreadsheet_b64string: str) -> str:
         """
         Structurally convert the core metadata, worksheets, tables, pivot tables, charts, shapes, and other information of an Excel workbook into a JObject type JSON object, for scenarios such as data export, API responses, and log recording.
@@ -184,7 +182,10 @@ def register_tools() -> None:
         return core.management.get_spreadsheet_structure(spreadsheet_b64string)
 
     @mcp.tool(
-        description="Save a spreadsheet in cloud storage to another format while enforcing a print-scaling strategy for large reports (e.g. compress all data onto one page, or fit columns to page width) so the output matches the intended page layout instead of truncating content. Scaling only applies when the target format's save options support it; otherwise the call fails with a clear error rather than silently ignoring the mode.\n\nParameters:\n- file_uuid: The unique identifier of the stored workbook.\n- target_format: The desired output format (e.g. 'PDF', 'CSV', 'XLSX').\n- scaling_mode: one of NoScaling, FitSheetOnOnePage, FitAllColumnsOnOnePage.\n  - NoScaling: no automatic scaling; honors the worksheet's own page setup.\n  - FitSheetOnOnePage: scale all rows and columns onto a single page (supported for PDF, XPS, DOCX, PPTX and image output).\n  - FitAllColumnsOnOnePage: scale all columns to one page width; rows may extend over multiple pages (supported for DOCX, PPTX and XPS output).\n  FitAllRowsOnOnePage is NOT supported by Aspose.Cells Cloud save options and requesting it returns an error.\nReturns:\n- The file_uuid of the saved file.")
+        description="Save a stored spreadsheet to target_format with a page-fit mode: "
+                    "NoScaling, FitSheetOnOnePage, or FitAllColumnsOnOnePage. "
+                    "FitAllRowsOnOnePage is unsupported and returns an error; a mode the target format "
+                    "cannot honor also fails instead of being silently ignored. Returns the new file_uuid.")
     def save_spreadsheet_as_with_scaling_mode(file_uuid:str ,target_format:str, scaling_mode:str ):
         """
         Converts a source spreadsheet to a specified format and saves it to a new path,
@@ -192,7 +193,6 @@ def register_tools() -> None:
         FitAllRowsOnOnePage is rejected: no Aspose.Cells save-options model supports it.
         """
         return core.convert.save_spreadsheet_as_with_scaling_mode(file_uuid, target_format, scaling_mode)
-
     @mcp.tool(description="This tool saves spreadsheet data in a specified format and applies custom save options. It allows users to precisely control the behavior of the output file through a JSON object, such as setting passwords, optimizing output, or adjusting rendering properties.")
     def save_spreadsheet_as_with_save_options_json_data( file_uuid :str, target_format:str,save_options_json_data :str):
         """
@@ -206,382 +206,160 @@ def register_tools() -> None:
         - The file_uuid of the converted file.
          """
         return core.convert.save_spreadsheet_as_with_save_options_json_data(file_uuid,target_format,save_options_json_data)
+    @mcp.tool(description=(
+        "Convert inline spreadsheet content (Base64) to format and return the result as a Base64 string. "
+        "Pass the content in spreadsheet_b64string; input may be XLSX, XLS, ODS, CSV, JSON or XML. "
+        "format may be PDF, CSV, JSON, HTML, XLSX, ODS, XPS and others. "
+        "`ods_b64string` is accepted as a deprecated alias for `spreadsheet_b64string`."))
+    def convert(format: str, spreadsheet_b64string: str = None, ods_b64string: str = None):
+        """Convert Base64 content to one target format; see the tool description."""
+        content = spreadsheet_b64string if spreadsheet_b64string not in (None, "") else ods_b64string
+        return core.convert.convert_b64(content, format)
 
-    @mcp.tool(description="Convert Spreadsheet content (provided as a Base64 string) to a specified format such as PDF, CSV, HTML, or XPS.")
-    def convert_spreadsheet(spreadsheet_b64string: str, format:str):
-        """
-       Converts a Spreadsheet file to various other formats.
+    @mcp.tool(description=(
+        "Edit text in a stored workbook (file_uuid) in one call. "
+        "operation is required; pass only the arguments that operation uses. "
+        "Operations: trim | trim_leading | trim_trailing (trim_text, default ' '); "
+        "remove_extra_line_breaks | remove_all_line_breaks; "
+        "word_case (word_case_type=UpperCase|LowerCase|TitleCase|SentenceCase|ToggleCase); "
+        "remove_non_printing_characters | remove_text_characters | remove_numeric_characters | "
+        "remove_symbols | remove_punctuation_marks; "
+        "remove_custom_characters (custom_characters, case_sensitive); "
+        "remove_first_n_characters | remove_last_n_characters (number>=1); "
+        "remove_before_text | remove_after_text (text, case_sensitive); "
+        "add_text_at_head | add_text_at_tail (text); "
+        "add_text_before_text | add_text_after_text (text, select_text); "
+        "convert_number_to_text; convert_line_break_to_text (target_text). "
+        "Targets the first worksheet's used range unless worksheet and/or range (A1 notation) are given. "
+        "Legacy operation names trim_text/trim_text_from_leading/trim_text_from_trailing are accepted. "
+        "Returns true on success."))
+    def edit_text(file_uuid: str, operation: str, worksheet: str = None,
+                  range: str = None, _range: str = None, text: str = None,
+                  select_text: str = None, target_text: str = None,
+                  custom_characters: str = None, number: int = None,
+                  case_sensitive: bool = False, word_case_type: str = 'UpperCase',
+                  trim_text: str = ' ') -> bool:
+        """Run one of the 22 text edits by name; see the tool description."""
+        return core.edit.edit_text(
+            file_uuid, operation, worksheet=worksheet, range=range, _range=_range,
+            text=text, select_text=select_text, target_text=target_text,
+            custom_characters=custom_characters, number=number,
+            case_sensitive=case_sensitive, word_case_type=word_case_type,
+            trim_characters=trim_text)
 
-       This tool accepts the raw content of a Spreadsheet file encoded as a Base64 string
-       and a target format string, returning the converted file content.
+    @mcp.tool(annotations=_READ_ONLY,
+              description="List files stored by this server, newest first, with name, size, source, timestamps and expiry. Page with limit/offset.")
+    def list_files(limit: int = 50, offset: int = 0):
+        """List ready file handles; use this before deleting or reusing a file."""
+        return core.files.list_stored_files(limit, offset)
 
-       Parameters:
-       - spreadsheet_b64string: The content of the Spreadsheet file (e.g., .xlsx, .ods, .txt, .json, .xml, .xls, and so on) encoded as a Base64 string.
-                          Note: Do not pass a file path; the file content must be read and encoded first.
-       - format: The desired output format (e.g., 'PDF', 'CSV', 'HTML', 'XPS', 'ODS').
-       """
-        return core.convert.convert_spreadsheet( spreadsheet_b64string , format=format )
+    @mcp.tool(annotations=_READ_ONLY,
+              description="Return metadata for one file_uuid (name, size, source, timestamps, expiry) plus a short-lived direct-download URL when the file is usable.")
+    def get_file_info(file_uuid: str):
+        """Describe one stored file and, when usable, mint a download link."""
+        return core.files.get_file_info(file_uuid)
 
-    @mcp.tool(name="convert_excel_to_pdf", description="Convert an Excel file to PDF. Input must be provided as a Base64 encoded string.")
-    def convert_excel_to_pdf(spreadsheet_b64string: str):
-        """
-        Converts Excel content (XLSX/XLS) to a PDF document.
+    @mcp.tool(annotations=ToolAnnotations(destructiveHint=True),
+              description="Permanently delete a stored file from Aspose Cloud Storage and the local registry. Requires confirm=true; the uuid stops resolving.")
+    def delete_file(file_uuid: str, confirm: bool = False):
+        """Delete a file and its cloud object (confirmation required)."""
+        return core.files.delete_file(file_uuid, confirm)
 
-        This tool accepts the raw file content encoded in Base64 and returns the converted PDF.
-        Use this when the user wants to transform a spreadsheet into a non-editable format.
+    @mcp.tool(annotations=ToolAnnotations(destructiveHint=True),
+              description="Delete files whose TTL has expired, including their cloud objects. Dry-run by default; pass dry_run=false to actually delete.")
+    def cleanup_expired(dry_run: bool = True):
+        """Remove expired handles and their paid-for cloud storage objects."""
+        return core.files.cleanup_expired(dry_run)
 
-        Parameters:
-        - spreadsheet_b64string: The content of the Excel file encoded as a Base64 string.
-                           Do not pass a file path; the content must be read and encoded first.
-        """
-        return core.convert.convert_spreadsheet_to_pdf(spreadsheet_b64string)
+    @mcp.tool(annotations=_READ_ONLY,
+              description="Return a short-lived direct-download URL for a stored file, for artifacts too large to return inline as Base64.")
+    def get_download_link(file_uuid: str, ttl_seconds: int = 300):
+        """Mint an HMAC-signed, expiring download URL for one file."""
+        return core.files.get_download_link(file_uuid, ttl_seconds)
 
-    @mcp.tool(name="convert_ods_to_pdf",description="Convert a ODS file to PDF. Input must be provided as a Base64 encoded string.")
-    def convert_ods_to_pdf(ods_b64string: str):
-        """
-        Converts Open Document content (ods) to a PDF document.
+    @mcp.tool(annotations=_READ_ONLY,
+              description="Read the populated cells of a range from a stored workbook as JSON. "
+                          "worksheet defaults to the first sheet; range (A1 notation, e.g. 'A1:D20') defaults "
+                          "to that sheet's used range. Returns a sparse 'cells' list (0-based row/column, "
+                          "value, formula, type) plus a dense 'grid' of values when small enough. "
+                          "Ranges over 50000 populated cells fail with a 'narrow the range' error.")
+    def read_range(file_uuid: str, worksheet: str = None, range: str = None):
+        """Read a cell range (values/formulas) from a stored workbook."""
+        return core.read.read_range(file_uuid, worksheet, range)
 
-        This tool accepts the raw file content encoded in Base64 and returns the converted PDF.
-        Use this when the user wants to transform a spreadsheet into a non-editable format.
+    @mcp.tool(annotations=_READ_ONLY,
+              description="Summarize a stored workbook without the full structure payload: worksheet names, "
+                          "used range, row/column counts and counts of tables, charts, pivot tables, shapes, "
+                          "merged cells and other objects. Use it before read_range or an edit.")
+    def get_worksheet_summary(file_uuid: str):
+        """Compact worksheet inventory for one stored file."""
+        return core.read.summarize_workbook(file_uuid)
 
-        Parameters:
-        - ods_b64string: The content of the Open Document file encoded as a Base64 string.
-                           Do not pass a file path; the content must be read and encoded first.
-        """
-        return core.convert.convert_spreadsheet_to_pdf(ods_b64string)
+    @mcp.tool(annotations=_READ_ONLY,
+              description="List the named conversion presets (format plus page setup, such as 'pdf-one-page' "
+                          "or 'xps-fit-columns'), with the format and scaling mode each applies.")
+    def list_conversion_presets():
+        """Discovery for convert_with_preset."""
+        return core.convert.list_conversion_presets()
 
-    @mcp.tool(name="convert_excel_to_csv",description="Convert Excel content (provided as a Base64 string) to CSV format.")
-    def convert_excel_to_csv(spreadsheet_b64string: str):
-        """
-         Converts an Excel file to CSV format.
+    @mcp.tool(description="Save a stored workbook using a named conversion preset (see list_conversion_presets), "
+                          "for example preset='pdf-one-page'. Page-setup presets fail loudly when the target format "
+                          "cannot honour the mode. Returns the new file_uuid.")
+    def convert_with_preset(file_uuid: str, preset: str):
+        """Preset-based save-as for one stored workbook."""
+        return core.convert.convert_with_preset(file_uuid, preset)
 
-         This tool accepts the raw content of an Excel file encoded as a Base64 string
-         and returns the converted CSV data (usually as a string or Base64).
+    @mcp.tool(description="Queue several operations as one background batch and return a batch_id immediately. "
+                          "operations is a list of objects: "
+                          "{operation:'convert', file_uuid, target_format|preset}; "
+                          "{operation:'read_range', file_uuid, worksheet?, range?}; "
+                          "{operation:'summary', file_uuid}. "
+                          "Operations run on a bounded worker pool; poll get_batch for progress and results. "
+                          "Batch state is in-process and expires; re-run rather than relying on old batch ids.")
+    def submit_batch(operations: list[dict]):
+        """Start a background batch job."""
+        return core.batch.submit_batch(operations)
 
-         Parameters:
-         - spreadsheet_b64string: The content of the Excel file (.xlsx or .xls) encoded as a Base64 string.
-                            Note: Do not pass a file path; the file content must be read and encoded first.
-         """
-        return core.convert.convert_excel_to_csv(spreadsheet_b64string)
+    @mcp.tool(annotations=_READ_ONLY,
+              description="Poll a batch submitted with submit_batch: status (queued|running|completed|failed), "
+                          "counts, and per-operation result or error. Finished batches expire; an unknown id "
+                          "means it was lost on restart or aged out.")
+    def get_batch(batch_id: str):
+        """Progress and results for one batch job."""
+        return core.batch.get_batch(batch_id)
 
-    @mcp.tool(name="convert_excel_to_json",description="Convert Excel content (provided as a Base64 string) to JSON format")
-    def convert_excel_to_json(spreadsheet_b64string: str):
-        """
-        Converts an Excel file to JSON format.
+    _TOOLS_REGISTERED = True
+    register_resources()
 
-        This tool accepts the raw content of an Excel file encoded as a Base64 string
-        and returns the converted JSON data representing the spreadsheet rows and columns.
 
-        Parameters:
-        - spreadsheet_b64string: The content of the Excel file (.xlsx or .xls) encoded as a Base64 string.
-                           Note: Do not pass a file path; the file content must be read and encoded first.
-        """
-        return core.convert.convert_spreadsheet_to_json(spreadsheet_b64string)
+_RESOURCES_REGISTERED = False
 
-    @mcp.tool(name ="convert_excel",
-        description="Convert Excel content (provided as a Base64 string) to a specified format such as PDF, CSV, HTML, or XPS.")
-    def convert_excel(spreadsheet_b64string: str, format: str):
-        """
-       Converts an Excel file to various other formats.
 
-       This tool accepts the raw content of an Excel file encoded as a Base64 string
-       and a target format string, returning the converted file content.
+def register_resources() -> None:
+    """Expose stored files as read-only MCP resources (idempotent).
 
-       Parameters:
-       - spreadsheet_b64string: The content of the Excel file (.xlsx or .xls) encoded as a Base64 string.
-                          Note: Do not pass a file path; the file content must be read and encoded first.
-       - format: The desired output format (e.g., 'PDF', 'CSV', 'HTML', 'XPS', 'ODS').
-       """
-        return core.convert.convert_spreadsheet(spreadsheet_b64string, format)
+    Resources let a client discover state without spending a tool call: the
+    collection URI lists stored files, and the template URI returns one file's
+    metadata (including a short-lived download link). Only registry metadata is
+    exposed — never workbook contents — so subscribing to a resource cannot pull
+    a large payload into the client by accident.
+    """
+    global _RESOURCES_REGISTERED
+    if _RESOURCES_REGISTERED:
+        return
 
-    @mcp.tool(name="trim_text",description="Removes specified leading and trailing characters from text values within a specified range of a worksheet in an Excel file using Aspose.Cells Cloud API. Returns True if the operation succeeds."  )
-    def trim_text(file_uuid: str,worksheet:str = None ,_range:str = None,trim_text:str = ' ')->bool:
-        """
-        Removes specified leading and trailing characters from text values in a given worksheet range. This function uses Aspose.Cells Cloud API to process an Excel file and trim unwanted characters from the beginning and end of each cell's text content within the specified range. It is useful for cleaning data by removing extra spaces, punctuation, or other recurring characters.
+    @mcp.resource("cells-mcp://files", name="stored-files", mime_type="application/json",
+                  description="Files currently stored by this server, newest first, with metadata and expiry.")
+    def stored_files() -> dict:
+        return core.files.list_stored_files(limit=200, offset=0)
 
-        :param file_uuid (str ):  Unique identifier of the target Excel file in Aspose.Cells Cloud storage(require).
-        :param worksheet (str, optional): Name of the worksheet (case-sensitive) where the cells reside. If None or empty string, the operation applies to the first worksheet. Defaults to None.
-        :param _range (str, optional): Target cell range in standard A1 notation (e.g., "A1:B10") or a named range. Supports single cells, contiguous blocks, or entire columns/rows. If None or empty string, applies to all used (non-empty) cells in the worksheet. Defaults to None.
-        :param trim_text (str, optional): Character(s) to strip from both the beginning and the end of each text cell. Defaults to a single space character (' ').
-        :return: True if the operation succeeds.
-        """
-        return core.edit.trim_text(file_uuid,worksheet,_range,trim_text)
+    @mcp.resource("cells-mcp://files/{file_uuid}", name="stored-file",
+                  mime_type="application/json",
+                  description="Metadata for one stored file, plus a short-lived direct-download link when usable.")
+    def stored_file(file_uuid: str) -> dict:
+        return core.files.get_file_info(file_uuid)
 
-    @mcp.tool(name="trim_text_from_leading",description="Removes specified leading characters only (from the beginning) of text values within a specified range of a worksheet in an Excel file using Aspose.Cells Cloud API. Returns True if the operation succeeds." )
-    def trim_text_from_leading(file_uuid: str,worksheet:str = None ,_range:str = None,trim_text:str = ' ')->bool:
-        """
-        Removes specified leading characters from the beginning of text values in a worksheet range. This function uses Aspose.Cells Cloud API to process an Excel file and trim unwanted characters only from the start (left side) of each cell's text content. Unlike trim_text(), this does NOT remove trailing characters. It is ideal for cleaning data with consistent prefixes like extra spaces, indentation markers, or special characters at the beginning of cells.
-
-        :param file_uuid (str ):  Unique identifier of the target Excel file in Aspose.Cells Cloud storage(require).
-        :param worksheet (str, optional): Name of the worksheet (case-sensitive) where the cells reside. If None or empty string, the operation applies to the first worksheet. Defaults to None.
-        :param _range (str, optional): Target cell range in standard A1 notation (e.g., "A1:B10") or a named range. Supports single cells, contiguous blocks, or entire columns/rows. If None or empty string, applies to all used (non-empty) cells in the worksheet. Defaults to None.
-        :param trim_text (str, optional): Character(s) to strip from the beginning of each text cell only. Defaults to a single space character (' ')..
-        :return: True if the operation succeeds.
-        """
-        return core.edit.trim_text_from_leading(file_uuid,worksheet,_range,trim_text)
-
-    @mcp.tool(name="trim_text_from_trailing",description="Removes specified trailing characters only (from the end) of text values within a specified range of a worksheet in an Excel file using Aspose.Cells Cloud API. Returns True if the operation succeeds." )
-    def trim_text_from_trailing(file_uuid: str,worksheet:str = None ,_range:str = None,trim_text:str = ' ')->bool:
-        """
-        Removes specified trailing characters from the end of text values in a worksheet range. This function uses Aspose.Cells Cloud API to process an Excel file and trim unwanted characters only from the end (right side) of each cell's text content. Unlike trim_text(), this does NOT remove leading characters. It is ideal for cleaning data with consistent suffixes like extra spaces, line-ending markers, or special characters at the end of cells.
-
-        :param file_uuid (str ):  Unique identifier of the target Excel file in Aspose.Cells Cloud storage(require).
-        :param worksheet (str, optional): Name of the worksheet (case-sensitive) where the cells reside. If None or empty string, the operation applies to the first worksheet. Defaults to None.
-        :param _range (str, optional): Target cell range in standard A1 notation (e.g., "A1:B10") or a named range. Supports single cells, contiguous blocks, or entire columns/rows. If None or empty string, applies to all used (non-empty) cells in the worksheet. Defaults to None.
-        :param trim_text (str, optional): Character(s) to strip from the end of each text cell only. Defaults to a single space character (' ')..
-        :return: True if the operation succeeds.
-        """
-        return core.edit.trim_text_from_trailing(file_uuid,worksheet,_range,trim_text)
-
-    @mcp.tool(name="remove_extra_line_breaks",description="Removes excessive line breaks (multiple consecutive newline characters) from text values within a specified range of a worksheet in an Excel file using Aspose.Cells Cloud API. Collapses multiple line breaks into single line breaks or removes them entirely based on configuration. Returns True if the operation succeeds." )
-    def remove_extra_line_breaks(file_uuid: str,worksheet:str = None ,_range:str = None)->bool:
-        """
-         Cleans text by removing excessive consecutive line breaks within cells in an Excel worksheet. This function uses Aspose.Cells Cloud API to process an Excel file and normalize line breaks in text cells. It identifies sequences of multiple newline characters (e.g., '\n\n\n', '\r\n\r\n') and reduces them to a single line break, making text more readable and consistent. Leading/trailing line breaks are typically removed entirely.
-
-        :param file_uuid (str ):  Unique identifier of the target Excel file in Aspose.Cells Cloud storage(require).
-        :param worksheet (str, optional): Name of the worksheet (case-sensitive) where the cells reside. If None or empty string, the operation applies to the first worksheet. Defaults to None.
-        :param _range (str, optional): Target cell range in standard A1 notation (e.g., "A1:B10") or a named range. Supports single cells, contiguous blocks, or entire columns/rows. If None or empty string, applies to all used (non-empty) cells in the worksheet. Defaults to None.
-        :return: True if the operation succeeds.
-        """
-        return core.edit.remove_extra_line_breaks(file_uuid,worksheet,_range)
-
-    @mcp.tool(name="remove_all_line_breaks",description="Removes ALL line break characters (including \\n, \\r\\n, \\r) from text values within a specified range of a worksheet in an Excel file using Aspose.Cells Cloud API. Converts multi-line text into single-line text by deleting all newline characters. Returns True if the operation succeeds." )
-    def remove_all_line_breaks(file_uuid: str,worksheet:str = None ,_range:str = None)->bool:
-        """
-        Removes ALL line break characters from text cells, converting multi-line text into single-line text. This function uses Aspose.Cells Cloud API to process an Excel file and delete every occurrence of newline characters ('\n', '\r\n', '\r', etc.) from text within cells. Unlike remove_extra_line_breaks() which preserves single line breaks, this function eliminates ALL line breaks, joining previously separate lines into continuous text. Spaces are NOT automatically added; words from different lines will be concatenated directly unless spaces already exist.
-
-        :param file_uuid (str ):  Unique identifier of the target Excel file in Aspose.Cells Cloud storage(require).
-        :param worksheet (str, optional): Name of the worksheet (case-sensitive) where the cells reside. If None or empty string, the operation applies to the first worksheet. Defaults to None.
-        :param _range (str, optional): Target cell range in standard A1 notation (e.g., "A1:B10") or a named range. Supports single cells, contiguous blocks, or entire columns/rows. If None or empty string, applies to all used (non-empty) cells in the worksheet. Defaults to None.
-        :return: True if the operation succeeds.
-        """
-        return core.edit.remove_all_line_breaks(file_uuid,worksheet,_range)
-
-    @mcp.tool(name="word_case",description="Converts text case (uppercase, lowercase, title case, sentence case, or toggle case) within a specified range of a worksheet in an Excel file using Aspose.Cells Cloud API. Returns True if the operation succeeds." )
-    def word_case(file_uuid: str,worksheet:str = None ,_range:str = None, word_case_type:str = 'UpperCase')->bool:
-        """
-        Converts text case within cells using specified transformation rules. This function uses Aspose.Cells Cloud API to process an Excel file and change the case of text values in cells. Supports multiple case conversion types including uppercase, lowercase, title case, sentence case, and toggle case. Ideal for standardizing text formatting across worksheets, preparing data for reports, or cleaning inconsistent capitalization.
-
-        :param file_uuid (str ):  Unique identifier of the target Excel file in Aspose.Cells Cloud storage(require).
-        :param worksheet (str, optional): Name of the worksheet (case-sensitive) where the cells reside. If None or empty string, the operation applies to the first worksheet. Defaults to None.
-        :param _range (str, optional): Target cell range in standard A1 notation (e.g., "A1:B10") or a named range. Supports single cells, contiguous blocks, or entire columns/rows. If None or empty string, applies to all used (non-empty) cells in the worksheet. Defaults to None.
-        :param word_case_type (str, optional): Type of case conversion to apply. Must be one of:
-                                        - 'UpperCase': Converts all letters to UPPERCASE
-                                        - 'LowerCase': Converts all letters to lowercase
-                                        - 'TitleCase': Converts to Title Case (Each Major Word Capitalized)
-                                        - 'SentenceCase': Converts to Sentence case. (First letter of sentence capitalized)
-                                        - 'ToggleCase': Swaps case (Hello → hELLO, World → wORLD)
-                                        Defaults to 'UpperCase'.
-        :return: True if the operation succeeds.
-        """
-        return core.edit.word_case(file_uuid,worksheet,_range,word_case_type)
-
-    @mcp.tool(name="remove_non_printing_characters",description="Removes all non-printing control characters (ASCII 0-31 except tab, newline, carriage return) and other invisible characters from text values within a specified range of a worksheet in an Excel file using Aspose.Cells Cloud API. Returns True if the operation succeeds." )
-    def remove_non_printing_characters(file_uuid: str,worksheet:str = None ,_range:str = None)->bool:
-        """
-        Removes non-printing control characters and invisible Unicode characters from text cells. This function uses Aspose.Cells Cloud API to process an Excel file and clean text by eliminating non-printing characters that can cause display issues, export problems, or data validation errors. It targets control characters (ASCII 0-31), Unicode control characters, and other invisible formatting marks while preserving standard whitespace (spaces, tabs, newlines, carriage returns).
-
-        :param file_uuid (str ):  Unique identifier of the target Excel file in Aspose.Cells Cloud storage(require).
-        :param worksheet (str, optional): Name of the worksheet (case-sensitive) where the cells reside. If None or empty string, the operation applies to the first worksheet. Defaults to None.
-        :param _range (str, optional): Target cell range in standard A1 notation (e.g., "A1:B10") or a named range. Supports single cells, contiguous blocks, or entire columns/rows. If None or empty string, applies to all used (non-empty) cells in the worksheet. Defaults to None.
-        :return: True if the operation succeeds.
-        """
-        return core.edit.remove_non_printing_characters(file_uuid,worksheet,_range)
-
-    @mcp.tool(name="remove_text_characters",description="Removes all text/alphabetic characters (A-Z, a-z) from cells within a specified range of a worksheet in an Excel file using Aspose.Cells Cloud API, preserving numbers, symbols, and whitespace. Returns True if the operation succeeds." )
-    def remove_text_characters(file_uuid: str,worksheet:str = None ,_range:str = None)->bool:
-        """
-        Removes all alphabetic characters (A-Z, a-z) from text cells, preserving numbers and symbols. This function uses Aspose.Cells Cloud API to process an Excel file and delete all letter characters from text within cells. It retains numeric digits (0-9), punctuation marks, spaces, symbols, and special characters. This is useful for extracting numeric data, cleaning product codes, isolating identifiers, or preparing data for mathematical operations.
-
-        :param file_uuid (str ):  Unique identifier of the target Excel file in Aspose.Cells Cloud storage(require).
-        :param worksheet (str, optional): Name of the worksheet (case-sensitive) where the cells reside. If None or empty string, the operation applies to the first worksheet. Defaults to None.
-        :param _range (str, optional): Target cell range in standard A1 notation (e.g., "A1:B10") or a named range. Supports single cells, contiguous blocks, or entire columns/rows. If None or empty string, applies to all used (non-empty) cells in the worksheet. Defaults to None.
-        :return: True if the operation succeeds.
-        """
-        return core.edit.remove_text_characters(file_uuid,worksheet,_range)
-
-    @mcp.tool(name="remove_numeric_characters",description="Removes all numeric digit characters (0-9) from cells within a specified range of a worksheet in an Excel file using Aspose.Cells Cloud API, preserving letters, symbols, and whitespace. Returns True if the operation succeeds." )
-    def remove_numeric_characters(file_uuid: str,worksheet:str = None ,_range:str = None)->bool:
-        """
-        Removes all numeric digit characters (0-9) from text cells, preserving letters and symbols. This function uses Aspose.Cells Cloud API to process an Excel file and delete all numeric digits from text within cells. It retains alphabetic characters (A-Z, a-z), punctuation marks, spaces, symbols, and special characters. This is useful for extracting text content, cleaning identifiers, removing order numbers, preparing data for text analysis, or isolating alphabetic codes from mixed alphanumeric data.
-
-        :param file_uuid (str ):  Unique identifier of the target Excel file in Aspose.Cells Cloud storage(require).
-        :param worksheet (str, optional): Name of the worksheet (case-sensitive) where the cells reside. If None or empty string, the operation applies to the first worksheet. Defaults to None.
-        :param _range (str, optional): Target cell range in standard A1 notation (e.g., "A1:B10") or a named range. Supports single cells, contiguous blocks, or entire columns/rows. If None or empty string, applies to all used (non-empty) cells in the worksheet. Defaults to None.
-        :return: True if the operation succeeds.
-        """
-        return core.edit.remove_numeric_characters(file_uuid,worksheet,_range)
-
-    @mcp.tool(name="remove_symbols",description="Removes all symbol and special characters (punctuation, currency symbols, mathematical operators, etc.) from cells within a specified range of a worksheet in an Excel file using Aspose.Cells Cloud API, preserving alphanumeric characters (A-Z, a-z, 0-9) and whitespace. Returns True if the operation succeeds." )
-    def remove_symbols(file_uuid: str,worksheet:str = None ,_range:str = None)->bool:
-        """
-        Removes all symbol and special characters from text cells, preserving only alphanumeric characters and whitespace. This function uses Aspose.Cells Cloud API to process an Excel file and delete all symbol characters from text within cells. It retains only letters (A-Z, a-z), numbers (0-9), and whitespace characters (spaces, tabs, line breaks). All punctuation marks, currency symbols, mathematical operators, brackets, quotes, and other special symbols are removed. This is useful for cleaning text for database storage, creating slugs, generating safe filenames, preparing data for machine learning, or standardizing text for comparison operations.
-
-        :param file_uuid (str ):  Unique identifier of the target Excel file in Aspose.Cells Cloud storage(require).
-        :param worksheet (str, optional): Name of the worksheet (case-sensitive) where the cells reside. If None or empty string, the operation applies to the first worksheet. Defaults to None.
-        :param _range (str, optional): Target cell range in standard A1 notation (e.g., "A1:B10") or a named range. Supports single cells, contiguous blocks, or entire columns/rows. If None or empty string, applies to all used (non-empty) cells in the worksheet. Defaults to None.
-        :return: True if the operation succeeds.
-        """
-        return core.edit.remove_symbols(file_uuid,worksheet,_range)
-
-    @mcp.tool(name="remove_punctuation_marks",description="Removes punctuation marks from text cells while preserving alphanumeric characters and other symbols. This function uses Aspose.Cells Cloud API to process an Excel file and delete punctuation marks from text within cells. It removes sentence-ending punctuation (periods, question marks, exclamation points), internal punctuation (commas, semicolons, colons), quotation marks, apostrophes, parentheses, brackets, and other punctuation. However, it preserves letters (A-Z, a-z), numbers (0-9), spaces, and other symbol characters like currency symbols ($, €, £), mathematical operators (+, -, =, *, /), and special symbols (@, #, %, &, etc.). This is useful for text preprocessing in NLP, removing sentence boundaries for analysis, cleaning text for word counting, or preparing data for text mining where punctuation is considered noise." )
-    def remove_punctuation_marks(file_uuid: str,worksheet:str = None ,_range:str = None)->bool:
-        """
-        Removes punctuation marks from text cells while preserving alphanumeric characters and other symbols. This function uses Aspose.Cells Cloud API to process an Excel file and delete punctuation marks from text within cells. It removes sentence-ending punctuation (periods, question marks, exclamation points), internal punctuation (commas, semicolons, colons), quotation marks, apostrophes, parentheses, brackets, and other punctuation. However, it preserves letters (A-Z, a-z), numbers (0-9), spaces, and other symbol characters like currency symbols ($, €, £), mathematical operators (+, -, =, *, /), and special symbols (@, #, %, &, etc.). This is useful for text preprocessing in NLP, removing sentence boundaries for analysis, cleaning text for word counting, or preparing data for text mining where punctuation is considered noise.
-
-        :param file_uuid (str ):  Unique identifier of the target Excel file in Aspose.Cells Cloud storage(require).
-        :param worksheet (str, optional): Name of the worksheet (case-sensitive) where the cells reside. If None or empty string, the operation applies to the first worksheet. Defaults to None.
-        :param _range (str, optional): Target cell range in standard A1 notation (e.g., "A1:B10") or a named range. Supports single cells, contiguous blocks, or entire columns/rows. If None or empty string, applies to all used (non-empty) cells in the worksheet. Defaults to None.
-        :return: True if the operation succeeds.
-        """
-        return core.edit.remove_punctuation_marks(file_uuid,worksheet,_range)
-
-    @mcp.tool(name="remove_custom_characters",description="Removes user-specified custom characters from text values within a specified range of a worksheet in an Excel file using Aspose.Cells Cloud API. Supports case-sensitive or case-insensitive removal. Returns True if the operation succeeds." )
-    def remove_custom_characters(file_uuid: str,custom_characters:str, worksheet:str = None ,_range:str = None, case_sensitive:bool = False)->bool:
-        """
-        Removes user-specified custom characters from text cells with flexible case sensitivity options. This function uses Aspose.Cells Cloud API to process an Excel file and delete all occurrences of specific characters defined by the user. Unlike specialized removal functions (e.g., remove_punctuation_marks, remove_symbols), this function gives complete control over exactly which characters to remove. It can handle single characters, multiple characters, and supports case-sensitive or case-insensitive removal. This is ideal for cleaning data with specific problematic characters, preparing text for legacy systems, removing custom delimiters, or sanitizing input for specific formats.
-
-        :param file_uuid (str ):  Unique identifier of the target Excel file in Aspose.Cells Cloud storage(require).
-        :param custom_characters (str): String containing all characters to be removed. Each character in this string will be individually removed wherever it appears.
-        :param worksheet (str, optional): Name of the worksheet (case-sensitive) where the cells reside. If None or empty string, the operation applies to the first worksheet. Defaults to None.
-        :param _range (str, optional): Target cell range in standard A1 notation (e.g., "A1:B10") or a named range. Supports single cells, contiguous blocks, or entire columns/rows. If None or empty string, applies to all used (non-empty) cells in the worksheet. Defaults to None.
-        :param case_sensitive (str, optional): Controls case sensitivity for letter removal. Defaults to False.
-        :return: True if the operation succeeds.
-        """
-        return core.edit.remove_custom_characters(file_uuid,worksheet,_range,custom_characters,case_sensitive )
-
-    @mcp.tool(name="remove_first_n_characters",description="Removes the first N characters from the beginning of each text cell within a specified range of a worksheet in an Excel file using Aspose.Cells Cloud API. Returns True if the operation succeeds." )
-    def remove_first_n_characters(file_uuid: str, number:int,worksheet:str = None ,_range:str = None)->bool:
-        """
-        Removes the first N characters from the beginning of each text cell in the specified range. This function uses Aspose.Cells Cloud API to process an Excel file and delete a specified number of characters from the start (left side) of each text string within cells. The removal is character-based, counting each character including letters, numbers, symbols, and spaces. This is useful for removing fixed prefixes, area codes, country codes, leading zeros, date prefixes, or any consistent pattern at the beginning of text strings.
-
-        :param file_uuid (str ):  Unique identifier of the target Excel file in Aspose.Cells Cloud storage(require).
-        :param number (int):  Number of characters to remove from the beginning of each text string. Must be a positive integer (1 or greater).If number exceeds the text length, the cell becomes empty.
-        :param worksheet (str, optional): Name of the worksheet (case-sensitive) where the cells reside. If None or empty string, the operation applies to the first worksheet. Defaults to None.
-        :param _range (str, optional): Target cell range in standard A1 notation (e.g., "A1:B10") or a named range. Supports single cells, contiguous blocks, or entire columns/rows. If None or empty string, applies to all used (non-empty) cells in the worksheet. Defaults to None.
-        :return: True if the operation succeeds.
-        """
-        return core.edit.remove_first_n_characters(file_uuid,worksheet,_range, number)
-
-    @mcp.tool(name="remove_last_n_characters",description="Removes the last N characters from the end of each text cell within a specified range of a worksheet in an Excel file using Aspose.Cells Cloud API. Returns True if the operation succeeds." )
-    def remove_last_n_characters(file_uuid: str, number:int,worksheet:str = None ,_range:str = None)->bool:
-        """
-        Removes the last N characters from the end of each text cell in the specified range. This function uses Aspose.Cells Cloud API to process an Excel file and delete a specified number of characters from the end (right side) of each text string within cells. The removal is character-based, counting each character including letters, numbers, symbols, and spaces. This is useful for removing fixed suffixes, file extensions, trailing codes, unit indicators, or any consistent pattern at the end of text strings.
-
-        :param file_uuid (str ):  Unique identifier of the target Excel file in Aspose.Cells Cloud storage(require).
-        :param number (int):  Number of characters to remove from the end of each text string. Must be a positive integer (1 or greater).If number exceeds the text length, the cell becomes empty.
-        :param worksheet (str, optional): Name of the worksheet (case-sensitive) where the cells reside. If None or empty string, the operation applies to the first worksheet. Defaults to None.
-        :param _range (str, optional): Target cell range in standard A1 notation (e.g., "A1:B10") or a named range. Supports single cells, contiguous blocks, or entire columns/rows. If None or empty string, applies to all used (non-empty) cells in the worksheet. Defaults to None.
-        :return: True if the operation succeeds.
-        """
-        return core.edit.remove_last_n_characters(file_uuid,worksheet,_range, number)
-
-    @mcp.tool(name="remove_before_text",description="Removes all characters before (to the left of) a specified delimiter text within each text cell in a worksheet range using Aspose.Cells Cloud API. Returns True if the operation succeeds." )
-    def remove_before_text(file_uuid: str, text:str, worksheet:str = None ,_range:str = None,  case_sensitive:bool = False)->bool:
-        """
-        Removes all characters before (to the left of) a specified delimiter text in each text cell. This function uses Aspose.Cells Cloud API to process an Excel file and delete everything that appears before a specific delimiter string within each text cell. The delimiter text itself can be kept as the new beginning of the string or removed. This is useful for extracting data after a specific marker, removing prefixes, cleaning log entries, parsing structured text, or isolating relevant portions of strings.
-
-        :param file_uuid (str ):  Unique identifier of the target Excel file in Aspose.Cells Cloud storage(require).
-        :param text (str): Delimiter text that marks the boundary. All characters before the first occurrence of this text (left side) will be removed. If the delimiter is not found, the cell remains unchanged.
-        :param worksheet (str, optional): Name of the worksheet (case-sensitive) where the cells reside. If None or empty string, the operation applies to the first worksheet. Defaults to None.
-        :param _range (str, optional): Target cell range in standard A1 notation (e.g., "A1:B10") or a named range. Supports single cells, contiguous blocks, or entire columns/rows. If None or empty string, applies to all used (non-empty) cells in the worksheet. Defaults to None.
-        :param case_sensitive (str, optional): Controls case sensitivity for letter removal. Defaults to False.
-        :return: True if the operation succeeds.
-        """
-        return core.edit.remove_before_text(file_uuid,worksheet,_range, text,case_sensitive)
-
-    @mcp.tool(name="remove_after_text",description="Removes all characters after (to the right of) a specified delimiter text within each text cell in a worksheet range using Aspose.Cells Cloud API. Returns True if the operation succeeds." )
-    def remove_after_text(file_uuid: str, text:str, worksheet:str = None ,_range:str = None,  case_sensitive:bool = False)->bool:
-        """
-        Removes all characters after (to the right of) a specified delimiter text in each text cell. This function uses Aspose.Cells Cloud API to process an Excel file and delete everything that appears after a specific delimiter string within each text cell. The delimiter text itself is kept and becomes the new end of the string. This is useful for extracting data before a specific marker, removing suffixes, cleaning log entries, parsing structured text, or isolating relevant portions of strings.
-
-        :param file_uuid (str ):  Unique identifier of the target Excel file in Aspose.Cells Cloud storage(require).
-        :param text (str): Delimiter text that marks the boundary. All characters after the first occurrence of this text (right side) will be removed. If the delimiter is not found, the cell remains unchanged.
-        :param worksheet (str, optional): Name of the worksheet (case-sensitive) where the cells reside. If None or empty string, the operation applies to the first worksheet. Defaults to None.
-        :param _range (str, optional): Target cell range in standard A1 notation (e.g., "A1:B10") or a named range. Supports single cells, contiguous blocks, or entire columns/rows. If None or empty string, applies to all used (non-empty) cells in the worksheet. Defaults to None.
-        :param case_sensitive (str, optional): Controls case sensitivity for letter removal. Defaults to False.
-        :return: True if the operation succeeds.
-        """
-        return core.edit.remove_after_text(file_uuid,worksheet,_range, text,case_sensitive)
-
-    @mcp.tool(name="add_text_at_head",description="Adds specified text to the beginning (head) of each text cell within a specified range of a worksheet in an Excel file using Aspose.Cells Cloud API. Returns True if the operation succeeds." )
-    def add_text_at_head(file_uuid: str, text:str, worksheet:str = None ,_range:str = None)->bool:
-        """
-        Adds specified text to the beginning (head) of each text cell in the specified range. This function uses Aspose.Cells Cloud API to process an Excel file and prepend a user-specified string to the start of every text cell within the target range. The original cell content is preserved and the new text is added before it. This is useful for adding prefixes, labels, identifiers, formatting markers, or any consistent text that should appear at the beginning of cell values.
-
-        :param file_uuid (str ):  Unique identifier of the target Excel file in Aspose.Cells Cloud storage(require).
-        :param text (str): Text string to be added at the beginning of each cell. Can include letters, numbers, spaces, punctuation, and special characters.
-        :param worksheet (str, optional): Name of the worksheet (case-sensitive) where the cells reside. If None or empty string, the operation applies to the first worksheet. Defaults to None.
-        :param _range (str, optional): Target cell range in standard A1 notation (e.g., "A1:B10") or a named range. Supports single cells, contiguous blocks, or entire columns/rows. If None or empty string, applies to all used (non-empty) cells in the worksheet. Defaults to None.
-        :return: True if the operation succeeds.
-        """
-        return core.edit.add_text_at_head(file_uuid,worksheet,_range, text)
-
-    @mcp.tool(name="add_text_at_tail",description="Adds specified text to the end(tail) of each text cell within a specified range of a worksheet in an Excel file using Aspose.Cells Cloud API. Returns True if the operation succeeds." )
-    def add_text_at_tail(file_uuid: str, text:str, worksheet:str = None ,_range:str = None)->bool:
-        """
-        Adds specified text to the end (tail) of each text cell in the specified range. This function uses Aspose.Cells Cloud API to process an Excel file and append a user-specified string to the end of every text cell within the target range. The original cell content is preserved and the new text is added after it. This is useful for adding suffixes, units, labels, identifiers, or any consistent text that should appear at the end of cell values.
-
-        :param file_uuid (str ):  Unique identifier of the target Excel file in Aspose.Cells Cloud storage(require).
-        :param text (str): Text string to be added at the end of each cell. Can include letters, numbers, spaces, punctuation, and special characters.
-        :param worksheet (str, optional): Name of the worksheet (case-sensitive) where the cells reside. If None or empty string, the operation applies to the first worksheet. Defaults to None.
-        :param _range (str, optional): Target cell range in standard A1 notation (e.g., "A1:B10") or a named range. Supports single cells, contiguous blocks, or entire columns/rows. If None or empty string, applies to all used (non-empty) cells in the worksheet. Defaults to None.
-        :return: True if the operation succeeds.
-        """
-        return core.edit.add_text_at_tail(file_uuid,worksheet,_range, text)
-
-    @mcp.tool(name="add_text_before_text",description="Adds specified text immediately before a target delimiter/selector text within each text cell in a worksheet range using Aspose.Cells Cloud API. Returns True if the operation succeeds." )
-    def add_text_before_text(file_uuid: str, text:str,select_text:str, worksheet:str = None ,_range:str = None)->bool:
-        """
-        Inserts specified text immediately before a target selector text in each text cell. This function uses Aspose.Cells Cloud API to process an Excel file and insert a user-specified string before the first occurrence of a target selector text within each cell. The original content is preserved, and the new text is added as a prefix to the selector text. This is useful for adding modifiers, prefixes, labels, or additional context before specific markers, delimiters, patterns, or keywords in text data.
-
-        :param file_uuid (str ):  Unique identifier of the target Excel file in Aspose.Cells Cloud storage(require).
-        :param text (str): Text string to be inserted before the target selector text.
-        :param select_text (str): Target delimiter or selector text that marks the insertion point. The new text will be placed immediately before the first occurrence of this string.
-        :param worksheet (str, optional): Name of the worksheet (case-sensitive) where the cells reside. If None or empty string, the operation applies to the first worksheet. Defaults to None.
-        :param _range (str, optional): Target cell range in standard A1 notation (e.g., "A1:B10") or a named range. Supports single cells, contiguous blocks, or entire columns/rows. If None or empty string, applies to all used (non-empty) cells in the worksheet. Defaults to None.
-        :return: True if the operation succeeds.
-        """
-        return core.edit.add_text_before_text(file_uuid,worksheet,_range, text,select_text)
-
-    @mcp.tool(name="add_text_after_text",description="Adds specified text immediately after a target delimiter/selector text within each text cell in a worksheet range using Aspose.Cells Cloud API. Returns True if the operation succeeds." )
-    def add_text_after_text(file_uuid: str, text:str,select_text:str, worksheet:str = None ,_range:str = None)->bool:
-        """
-        Inserts specified text immediately after a target selector text in each text cell. This function uses Aspose.Cells Cloud API to process an Excel file and insert a user-specified string after the first occurrence of a target selector text within each cell. The original content is preserved, and the new text is added as a suffix to the selector text. This is useful for adding units, modifiers, suffixes, comments, or additional context after specific markers, delimiters, patterns, or keywords in text data.
-
-        :param file_uuid (str ):  Unique identifier of the target Excel file in Aspose.Cells Cloud storage(require).
-        :param text (str): Text string to be inserted after the target selector text.
-        :param select_text (str): Target delimiter or selector text that marks the insertion point. The new text will be placed immediately after the first occurrence of this string.
-        :param worksheet (str, optional): Name of the worksheet (case-sensitive) where the cells reside. If None or empty string, the operation applies to the first worksheet. Defaults to None.
-        :param _range (str, optional): Target cell range in standard A1 notation (e.g., "A1:B10") or a named range. Supports single cells, contiguous blocks, or entire columns/rows. If None or empty string, applies to all used (non-empty) cells in the worksheet. Defaults to None.
-        :return: True if the operation succeeds.
-        """
-        return core.edit.add_text_after_text(file_uuid,worksheet,_range, text,select_text)
-
-    @mcp.tool(name="convert_number_to_text",description="Converts numeric values (integers, decimals, percentages, currencies, dates, times) to text strings within a specified range of a worksheet in an Excel file using Aspose.Cells Cloud API. Preserves formatting and converts to user-readable text representation. Returns True if the operation succeeds." )
-    def convert_number_to_text(file_uuid: str,worksheet:str = None ,_range:str = None)->bool:
-        """
-        Converts numeric values (numbers, dates, times, currencies, percentages) to text strings. This function uses Aspose.Cells Cloud API to process an Excel file and convert numeric cell values to their text representations. This is useful when you need to preserve leading zeros, prevent automatic numeric formatting, prepare data for text-based operations, export data to systems that require text format, or ensure consistent display regardless of locale settings. The conversion respects the cell's number formatting (decimal places, currency symbols, date formats, etc.) and converts the displayed value to a text string.
-
-        :param file_uuid (str ):  Unique identifier of the target Excel file in Aspose.Cells Cloud storage(require).
-        :param worksheet (str, optional): Name of the worksheet (case-sensitive) where the cells reside. If None or empty string, the operation applies to the first worksheet. Defaults to None.
-        :param _range (str, optional): Target cell range in standard A1 notation (e.g., "A1:B10") or a named range. Supports single cells, contiguous blocks, or entire columns/rows. If None or empty string, applies to all used (non-empty) cells in the worksheet. Defaults to None.
-        :return: True if the operation succeeds.
-        """
-        return core.edit.convert_number_to_text(file_uuid,worksheet,_range)
-
-    @mcp.tool(name="convert_line_break_to_text",description="Replaces all line break characters (\\n, \\r\\n, \\r) within text cells with a specified replacement text string in a worksheet range using Aspose.Cells Cloud API. Returns True if the operation succeeds." )
-    def convert_line_break_to_text(file_uuid: str,target_text:str,worksheet:str = None ,_range:str = None)->bool:
-        """
-        Replaces all line break characters with a specified replacement text in text cells. This function uses Aspose.Cells Cloud API to process an Excel file and replace all line break characters (newlines, carriage returns, line feeds) within text cells with a user-specified replacement string. This is useful for converting multi-line text to single-line format, preparing data for CSV export, normalizing text for database storage, formatting text for HTML/XML display, or replacing line breaks with custom separators like spaces, commas, orHTML <br> tags.
-
-        :param file_uuid (str ): Unique identifier of the target Excel file in Aspose.Cells Cloud storage(require).
-        :param target_text (str): Replacement text to substitute for line break characters.
-        :param worksheet (str, optional): Name of the worksheet (case-sensitive) where the cells reside. If None or empty string, the operation applies to the first worksheet. Defaults to None.
-        :param _range (str, optional): Target cell range in standard A1 notation (e.g., "A1:B10") or a named range. Supports single cells, contiguous blocks, or entire columns/rows. If None or empty string, applies to all used (non-empty) cells in the worksheet. Defaults to None.
-        :return: True if the operation succeeds.
-        """
-        return core.edit.convert_line_break_to_text(file_uuid,worksheet,_range,target_text)
+    _RESOURCES_REGISTERED = True
 
 
 def run_server(transport: str | None=None, host: str='0.0.0.0', port: int=8080, path: str='/mcp',
@@ -599,38 +377,209 @@ def run_server(transport: str | None=None, host: str='0.0.0.0', port: int=8080, 
 
     host_env = (os.getenv('MCP_HOST') or os.getenv('HOST') or host)
     port_env = int(os.getenv('MCP_PORT') or os.getenv('PORT') or port)
-    path_http_env = _normalize_path(os.getenv('MCP_PATH') or path)
-    path_sse_env = _normalize_path(os.getenv('MCP_SSE_PATH') or '/sse')
+    path_http_env = (os.getenv('MCP_PATH') or path)
+    path_sse_env = (os.getenv('MCP_SSE_PATH') or '/sse')
     logger.info('Starting Aspose.Cells Cloud MCP Server (FastMCP)...')
     logger.info('Transport: %s', tr)
-    if tr == 'streamable-http':
-        import uvicorn
-        # Anonymous access only: the former MCP_AUTH_TOKEN bearer-authentication
-        # feature was removed, so every HTTP request (including /health, /version
-        # and the MCP endpoints) is served without credentials.
-        app = mcp.http_app(path=path_http_env)
-        app = _wrap_cors(app)
-        logger.info('Listening on http://%s:%s%s (%s). No authentication configured — '
-                    'endpoints are open (anonymous access).', host_env, port_env, path_http_env, tr)
-        logger.info('CORS allowed origins: %s', _cors_origins())
-        uvicorn.run(app, host=host_env, port=port_env)
-    elif tr == 'sse':
-        import uvicorn
-        app = mcp.http_app(path=path_sse_env, transport='sse')
-        app = _wrap_cors(app)
-        logger.info('Listening on http://%s:%s%s (%s). No authentication configured — '
-                    'endpoints are open (anonymous access).', host_env, port_env, path_sse_env, tr)
-        logger.info('CORS allowed origins: %s', _cors_origins())
-        uvicorn.run(app, host=host_env, port=port_env)
+    if tr in {'streamable-http', 'sse'}:
+        path_for_tr = path_sse_env if tr == 'sse' else path_http_env
+        mode = core.auth.auth_mode()
+        if mode == 'apikey':
+            if core.auth.configured_key_hashes():
+                logger.info('HTTP API-key authentication is enabled (%d key hash(es) configured).',
+                            len(core.auth.configured_key_hashes()))
+            else:
+                logger.error('%s=apikey but %s has no valid SHA-256 key hashes; '
+                             'every protected request will be rejected.',
+                             core.auth.AUTH_MODE_ENV, core.auth.API_KEY_HASHES_ENV)
+        else:
+            logger.warning('No HTTP authentication configured — endpoints are open '
+                           '(anonymous access). Set %s=apikey for public deployments.',
+                           core.auth.AUTH_MODE_ENV)
+        logger.info('Listening on http://%s:%s%s (%s)', host_env, port_env, path_for_tr, tr)
+        mcp.run(transport=tr, host=host_env, port=port_env, path=path_for_tr,
+                middleware=[Middleware(core.auth.AuthAndLimitMiddleware)])
     else:
         mcp.run(transport='stdio')
 
-@mcp.custom_route("/health", methods=["GET"])
+# These four routes use a fixed /cells/mcp prefix rather than MCP_PATH: the
+# shipped Ingresses forward /cells/mcp without rewriting, and Kubernetes probes
+# hit the pod directly, so the deployment manifests and tests
+# (tests/test_manifests.py, tests/server/test_http_endpoints.py) must use these
+# exact paths. `/health` is liveness (process is up, independent of config);
+# `/ready` additionally verifies the credentials are present, so a Secret wiring
+# mistake keeps the pod out of the Service instead of failing every tool call.
+@mcp.custom_route("/cells/mcp/health", methods=["GET"])
 async def health_check(request):
     return JSONResponse({"status": "ok"})
-@mcp.custom_route("/version", methods=["GET"])
+
+
+@mcp.custom_route("/cells/mcp/ready", methods=["GET"])
+async def readiness_check(request):
+    missing = [name for name in ('ASPOSE_CLOUD_CLIENT_ID', 'ASPOSE_CLOUD_CLIENT_SECRET')
+               if not os.getenv(name)]
+    if missing:
+        return JSONResponse({"status": "error", "missing": missing}, status_code=503)
+    auth_problem = core.auth.readiness_problem()
+    if auth_problem:
+        return JSONResponse({"status": "error", **auth_problem}, status_code=503)
+    handle_problem = core.handles.configuration_problem()
+    if handle_problem:
+        return JSONResponse({"status": "error", "error": handle_problem}, status_code=503)
+    return JSONResponse({"status": "ok"})
+
+
+@mcp.custom_route("/cells/mcp/version", methods=["GET"])
 async def version(request):
     return JSONResponse({"version": __version__})
+
+
+@mcp.custom_route("/cells/mcp/metrics", methods=["GET"])
+async def metrics(request):
+    """Prometheus text exposition of in-process tool/HTTP counters."""
+    return PlainTextResponse(core.observability.render_prometheus(),
+                             media_type="text/plain; version=0.0.4; charset=utf-8")
+
+
+def _remove_quietly(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+@mcp.custom_route("/cells/mcp/files", methods=["POST"])
+async def upload_bytes(request):
+    """Direct binary upload: body is the file, ``X-File-Name`` names it.
+
+    Avoids Base64 inflation for large inputs (curl: ``--data-binary @book.xlsx``).
+    Returns the same ``file_uuid`` every other tool consumes.
+    """
+    limit = core.io.max_upload_bytes()
+    declared = request.headers.get("content-length")
+    if limit and declared and declared.isdigit() and int(declared) > limit:
+        return JSONResponse({"error": "file too large", "limit_bytes": limit}, status_code=413)
+    # Stream the body and abort as soon as the cap is crossed. Reading it in one
+    # ``await request.body()`` (the previous behaviour) buffered the whole upload
+    # before the size check, so a chunked request with no Content-Length could
+    # exhaust memory despite the cap.
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if limit and total > limit:
+            return JSONResponse({"error": "file too large", "limit_bytes": limit}, status_code=413)
+        chunks.append(chunk)
+    body = b"".join(chunks)
+    if not body:
+        return JSONResponse({"error": "empty body; send the file bytes"}, status_code=400)
+    decision = core.auth.consume_bytes(core.auth.current_identity(), total)
+    if not decision.allowed:
+        core.observability.record_rejection("quota_exceeded")
+        return JSONResponse(
+            {"error": "quota_exceeded",
+             "detail": "Daily byte quota exhausted; retry after midnight UTC."},
+            status_code=429, headers={"retry-after": str(decision.retry_after)})
+    try:
+        file_uuid = core.io.upload_file_bytes(body, request.headers.get("x-file-name"))
+    except Exception as exc:
+        return JSONResponse({"error": "upload failed", "detail": str(exc)}, status_code=502)
+    return JSONResponse({"file_uuid": file_uuid, "size_bytes": total}, status_code=201)
+
+
+@mcp.custom_route("/cells/mcp/files/{file_uuid}", methods=["GET"])
+async def download_stream(request):
+    """Stream a stored file to a browser/curl using a short-lived signed token."""
+    file_uuid = request.path_params.get("file_uuid", "")
+    token = request.query_params.get("token", "")
+    try:
+        core.files.verify_download_token(token, expected_uuid=file_uuid)
+    except (ValueError, RuntimeError) as exc:
+        return JSONResponse({"error": "forbidden", "detail": str(exc)}, status_code=403)
+    try:
+        handle = core.storage.resolve(file_uuid)
+    except ValueError as exc:
+        return JSONResponse({"error": "not found", "detail": str(exc)}, status_code=404)
+    try:
+        temp_path = core.files.download_to_temp(handle)
+    except Exception as exc:
+        return JSONResponse({"error": "download failed", "detail": str(exc)}, status_code=502)
+    # This route bypasses ToolMetricsMiddleware, so it must account for the
+    # bytes itself; otherwise the daily byte quota can be sidestepped by using
+    # the signed streaming link instead of the download_file tool.
+    try:
+        size = os.path.getsize(temp_path)
+    except OSError:
+        size = 0
+    decision = core.auth.consume_bytes(core.auth.current_identity(), size)
+    if not decision.allowed:
+        _remove_quietly(temp_path)
+        core.observability.record_rejection("quota_exceeded")
+        return JSONResponse(
+            {"error": "quota_exceeded",
+             "detail": "Daily byte quota exhausted; retry after midnight UTC."},
+            status_code=429, headers={"retry-after": str(decision.retry_after)})
+    return FileResponse(
+        temp_path,
+        media_type=core.files.media_type_for(handle),
+        filename=core.files.download_filename(handle),
+        background=BackgroundTask(_remove_quietly, temp_path),
+    )
+
+# --- browser client page ----------------------------------------------------
+# core/web/mcp_client.html served from THIS server, so it shares the MCP
+# endpoint's origin. That is the whole point: a page loaded from any other
+# origin is blocked by CORS (this server sends no CORS headers, deliberately),
+# while a same-origin page is not subject to the check at all — a browser only
+# enforces CORS across origins. No CORS configuration is needed for this route.
+# The page lives inside the ``core.web`` package so it ships in the wheel as
+# package data; a loose scripts/ asset would be missing from pip installs.
+_CLIENT_PAGE = Path(__file__).resolve().parent / 'core' / 'web' / 'mcp_client.html'
+
+# The page declares the endpoint it should default to as
+#   <meta name="mcp-path" content="__MCP_PATH__">
+# and this route substitutes the deployment's real path, because MCP_PATH is
+# configurable (/mcp in the images, /cells/mcp in the shipped manifests). Opened
+# straight from disk instead of through this route, the placeholder is left
+# untouched and the page falls back to its own built-in default endpoint.
+_MCP_PATH_META_RE = re.compile(r'(<meta\s+name="mcp-path"\s+content=")[^"]*(")')
+
+
+def _default_http_path() -> str:
+    """The path this deployment serves the streamable-http MCP endpoint on."""
+    return os.getenv('MCP_PATH') or '/mcp'
+
+
+@mcp.custom_route("/cells/mcp/client", methods=["GET"])
+async def client_page(request):
+    """Serve the browser client page, same-origin with the MCP endpoint."""
+    try:
+        html = _CLIENT_PAGE.read_text(encoding='utf-8')
+    except OSError as exc:
+        # The page is package data of core.web, so this only happens when the
+        # install is incomplete (e.g. an sdist build filtered *.html out). Report
+        # that plainly instead of returning an empty 200 that looks like a
+        # broken page.
+        return JSONResponse(
+            {"error": "client page unavailable",
+             "detail": f"{_CLIENT_PAGE} could not be read: {exc}",
+             "hint": "core/web/mcp_client.html must be installed with the package"},
+            status_code=404)
+    # Escape defensively before injecting into an HTML attribute: the value
+    # comes from the environment.
+    safe_path = _default_http_path().replace('&', '&amp;').replace('"', '&quot;').replace('<', '&lt;')
+    html, substitutions = _MCP_PATH_META_RE.subn(lambda m: m.group(1) + safe_path + m.group(2), html, count=1)
+    if not substitutions:
+        logging.getLogger('mcp').warning(
+            'client page %s has no mcp-path meta tag; serving it unmodified so it '
+            'falls back to its built-in default endpoint', _CLIENT_PAGE)
+    return HTMLResponse(html)
+
+# Register at import time so any embedding that imports this module (a test
+# client, `fastmcp run mcp_server.py:mcp`, or an ASGI host) sees the full tool
+# list without having to call run_server(). The guard inside register_tools()
+# keeps this idempotent with run_server()'s own call.
+register_tools()
 
 if __name__ == '__main__':
     run_server()

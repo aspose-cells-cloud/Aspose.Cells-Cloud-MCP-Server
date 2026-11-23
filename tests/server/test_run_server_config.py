@@ -5,6 +5,7 @@ can assert the exact arguments run_server derives from environment variables and
 function arguments. ``register_tools`` is also stubbed to keep the tests fast.
 """
 
+import asyncio
 import os
 
 import pytest
@@ -45,8 +46,10 @@ def test_streamable_http_from_env(monkeypatch, patch_run, clean_transport_env):
     monkeypatch.setenv('MCP_PATH', '/mcp')
     srv.run_server()
     assert _http(patch_run) == {'transport': 'streamable-http', 'host': '127.0.0.1', 'port': 8081, 'path': '/mcp'}
-    # no middleware is ever attached now (bearer auth was removed -> anonymous)
-    assert 'middleware' not in patch_run
+    # The optional auth/limits middleware is always installed on HTTP transports;
+    # with MCP_AUTH_MODE=off (the default) it only adds request ids and limits.
+    assert len(patch_run['middleware']) == 1
+    assert patch_run['middleware'][0].cls is srv.core.auth.AuthAndLimitMiddleware
 
 
 def test_sse_from_env(monkeypatch, patch_run, clean_transport_env):
@@ -102,3 +105,47 @@ def test_env_credentials_are_preserved_without_args(monkeypatch, patch_run, clea
     srv.run_server()
     assert os.environ['ASPOSE_CLOUD_CLIENT_ID'] == 'id-from-env'
     assert os.environ['ASPOSE_CLOUD_CLIENT_SECRET'] == 'secret-from-env'
+
+
+# --- credential masking ------------------------------------------------------
+
+@pytest.mark.parametrize('value, expected', [
+    (None, '<unset>'),
+    ('', '<unset>'),
+    ('short', '****'),          # <= 8 chars: no character may survive
+    ('12345678', '****'),
+    ('123456789', '12****89'),
+])
+def test_mask_secret_never_reveals_short_values(value, expected):
+    assert srv._mask_secret(value) == expected
+
+
+# --- tool registration -------------------------------------------------------
+
+def test_tools_are_registered_on_import():
+    assert srv._TOOLS_REGISTERED
+    tool = asyncio.run(srv.mcp.get_tool('download_file'))
+    assert tool is not None
+
+
+def test_register_tools_is_idempotent(monkeypatch):
+    # The second call (run_server's) must not re-register and emit duplicate
+    # warnings; make any registration attempt fail loudly.
+    def boom(*args, **kwargs):
+        raise AssertionError('tools were registered twice')
+
+    monkeypatch.setattr(srv.mcp, 'tool', boom)
+    srv.register_tools()
+
+
+def test_read_only_tools_advertise_the_hint():
+    for name in ('download_file', 'get_structure_with_file_uuid',
+                 'get_spreadsheet_structure', 'list_supported_load_formats',
+                 'list_supported_save_formats'):
+        tool = asyncio.run(srv.mcp.get_tool(name))
+        assert tool.annotations is not None and tool.annotations.readOnlyHint is True, name
+
+
+def test_editing_tools_do_not_advertise_read_only():
+    tool = asyncio.run(srv.mcp.get_tool('upload_file'))
+    assert tool.annotations is None or tool.annotations.readOnlyHint is not True

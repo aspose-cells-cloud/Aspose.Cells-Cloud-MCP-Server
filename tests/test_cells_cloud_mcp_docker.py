@@ -50,7 +50,7 @@ class TestCellsCloudMCPHttp:
             tool_names = [t.name for t in tools]
 
             print(f"Available tools: {tool_names}")
-            assert "convert_excel_to_pdf" in tool_names, "Expected 'convert_excel_to_pdf' tool to be registered."
+            assert "convert" in tool_names, "Expected 'convert' tool to be registered."
 
             # 3. Use the tool for normal testing
             book1_xlsx = get_book1_xlsx()
@@ -58,8 +58,8 @@ class TestCellsCloudMCPHttp:
                 print("Do not get book1.xlsx")
             # print(book1_xlsx)
             result = await client.call_tool(
-                name='convert_excel_to_pdf',
-                arguments = {'spreadsheet_b64string': book1_xlsx}
+                name='convert',
+                arguments = {'format': 'pdf', 'spreadsheet_b64string': book1_xlsx}
             )
             if result.is_error:
                 assert False
@@ -79,8 +79,8 @@ class TestCellsCloudMCPHttp:
                 print("Do not get book1.xlsx")
 
             result = await client.call_tool(
-                name='convert_excel_to_csv',
-                arguments = {'spreadsheet_b64string': book1_xlsx}
+                name='convert',
+                arguments = {'format': 'csv', 'spreadsheet_b64string': book1_xlsx}
             )
 
             if result.is_error:
@@ -100,8 +100,8 @@ class TestCellsCloudMCPHttp:
                 print("Do not get book1.xlsx")
 
             result = await client.call_tool(
-                name='convert_excel_to_pdf',
-                arguments = {'spreadsheet_b64string': book1_xlsx}
+                name='convert',
+                arguments = {'format': 'pdf', 'spreadsheet_b64string': book1_xlsx}
             )
 
             if result.is_error:
@@ -121,8 +121,8 @@ class TestCellsCloudMCPHttp:
                 print("Do not get book1.xlsx")
 
             result = await client.call_tool(
-                name='convert_ods_to_pdf',
-                arguments = {'ods_b64string': book1_xlsx}
+                name='convert',
+                arguments = {'format': 'pdf', 'ods_b64string': book1_xlsx}
             )
 
             if result.is_error:
@@ -142,8 +142,8 @@ class TestCellsCloudMCPHttp:
                 print("Do not get book1.xlsx")
 
             result = await client.call_tool(
-                name='convert_excel_to_json',
-                arguments={'spreadsheet_b64string': book1_xlsx}
+                name='convert',
+                arguments={'format': 'json', 'spreadsheet_b64string': book1_xlsx}
             )
 
             if result.is_error:
@@ -164,7 +164,7 @@ class TestCellsCloudMCPHttp:
                 print("Do not get book1.xlsx")
 
             result = await client.call_tool(
-                name='convert_spreadsheet',
+                name='convert',
                 arguments={'spreadsheet_b64string': book1_xlsx,'format':'pdf'}
             )
 
@@ -234,79 +234,79 @@ class TestCellsCloudMCPHttp:
             file_uuid =  "".join([c.text for c in result.content if hasattr(c, 'text')])
 
             result = await client.call_tool(
-                name='trim_text_from_trailing',
-                arguments={'file_uuid': file_uuid,"worksheet":"Text","_range":"D4:D4"}
+                name='edit_text',
+                arguments={'operation': 'trim_trailing', 'file_uuid': file_uuid,"worksheet":"Text","range":"D4:D4"}
             )
 
             if result.is_error:
                 assert False
 
             result = await client.call_tool(
-                name='trim_text_from_leading',
-                arguments={'file_uuid': file_uuid,"worksheet":"Text","_range":"D4:D4"}
+                name='edit_text',
+                arguments={'operation': 'trim_leading', 'file_uuid': file_uuid,"worksheet":"Text","range":"D4:D4"}
             )
 
             if result.is_error:
                 assert False
 
             result = await client.call_tool(
-                name='remove_extra_line_breaks',
-                arguments={'file_uuid': file_uuid,"worksheet":"Text","_range":"D4:D4"}
+                name='edit_text',
+                arguments={'operation': 'remove_extra_line_breaks', 'file_uuid': file_uuid,"worksheet":"Text","range":"D4:D4"}
             )
 
             if result.is_error:
                 assert False
 
             result = await client.call_tool(
-                name='remove_all_line_breaks',
-                arguments={'file_uuid': file_uuid,"worksheet":"Text","_range":"D4:D4"}
+                name='edit_text',
+                arguments={'operation': 'remove_all_line_breaks', 'file_uuid': file_uuid,"worksheet":"Text","range":"D4:D4"}
             )
 
             if result.is_error:
                 assert False
 
             result = await client.call_tool(
-                name='word_case',
-                arguments={'file_uuid': file_uuid, "worksheet": "Text", "_range": "D4:D4"}
+                name='edit_text',
+                arguments={'operation': 'word_case', 'file_uuid': file_uuid, "worksheet": "Text", "range": "D4:D4"}
             )
 
             if result.is_error:
                 assert False
 
             result = await client.call_tool(
-                name='remove_non_printing_characters',
-                arguments={'file_uuid': file_uuid}
+                name='edit_text',
+                arguments={'operation': 'remove_non_printing_characters', 'file_uuid': file_uuid}
             )
 
             if result.is_error:
                 assert False
 
             result = await client.call_tool(
-                name='remove_text_characters',
-                arguments={'file_uuid': file_uuid}
+                name='edit_text',
+                arguments={'operation': 'remove_text_characters', 'file_uuid': file_uuid}
             )
 
             if result.is_error:
                 assert False
 
             result = await client.call_tool(
-                name='remove_numeric_characters',
-                arguments={'file_uuid': file_uuid}
+                name='edit_text',
+                arguments={'operation': 'remove_numeric_characters', 'file_uuid': file_uuid}
             )
 
             if result.is_error:
                 assert False
             result = await client.call_tool(
-                name='remove_symbols',
-                arguments={'file_uuid': file_uuid}
+                name='edit_text',
+                arguments={'operation': 'remove_symbols', 'file_uuid': file_uuid}
             )
 
             if result.is_error:
                 assert False
 
             result = await client.call_tool(
-                name='remove_punctuation_marks',
-                arguments={'file_uuid': file_uuid}
+                name='edit_text',
+                arguments={'operation': 'remove_punctuation_marks', 'file_uuid': file_uuid}
             )
 
             if result.is_error:
@@ -323,87 +323,87 @@ class TestCellsCloudMCPHttp:
             file_uuid =  "".join([c.text for c in result.content if hasattr(c, 'text')])
 
             result = await client.call_tool(
-                name='remove_custom_characters',
-                arguments={'file_uuid': file_uuid, 'custom_characters':'\t'}
+                name='edit_text',
+                arguments={'operation': 'remove_custom_characters', 'file_uuid': file_uuid, 'custom_characters':'\t'}
             )
 
             if result.is_error:
                 assert False
 
             result = await client.call_tool(
-                name='remove_first_n_characters',
-                arguments={'file_uuid': file_uuid,"number":2,"worksheet":"Text","_range":"D4:D4"}
+                name='edit_text',
+                arguments={'operation': 'remove_first_n_characters', 'file_uuid': file_uuid,"number":2,"worksheet":"Text","range":"D4:D4"}
             )
 
             if result.is_error:
                 assert False
 
             result = await client.call_tool(
-                name='remove_last_n_characters',
-                arguments={'file_uuid': file_uuid,"number":2,"worksheet":"Text","_range":"D4:D4"}
+                name='edit_text',
+                arguments={'operation': 'remove_last_n_characters', 'file_uuid': file_uuid,"number":2,"worksheet":"Text","range":"D4:D4"}
             )
 
             if result.is_error:
                 assert False
 
             result = await client.call_tool(
-                name='remove_before_text',
-                arguments={'file_uuid': file_uuid, "text": "Aspose"}
+                name='edit_text',
+                arguments={'operation': 'remove_before_text', 'file_uuid': file_uuid, "text": "Aspose"}
             )
 
             if result.is_error:
                 assert False
 
             result = await client.call_tool(
-                name='remove_after_text',
-                arguments={'file_uuid': file_uuid, "text": "Aspose"}
+                name='edit_text',
+                arguments={'operation': 'remove_after_text', 'file_uuid': file_uuid, "text": "Aspose"}
             )
 
             if result.is_error:
                 assert False
             result = await client.call_tool(
-                name='add_text_at_head',
-                arguments={'file_uuid': file_uuid, "text": "Aspose"}
-            )
-
-            if result.is_error:
-                assert False
-
-            result = await client.call_tool(
-                name='add_text_at_tail',
-                arguments={'file_uuid': file_uuid, "text": "Cells"}
+                name='edit_text',
+                arguments={'operation': 'add_text_at_head', 'file_uuid': file_uuid, "text": "Aspose"}
             )
 
             if result.is_error:
                 assert False
 
             result = await client.call_tool(
-                name='add_text_before_text',
-                arguments={'file_uuid': file_uuid, "text": "Cells","select_text":"Aspose."}
+                name='edit_text',
+                arguments={'operation': 'add_text_at_tail', 'file_uuid': file_uuid, "text": "Cells"}
             )
 
             if result.is_error:
                 assert False
 
             result = await client.call_tool(
-                name='add_text_after_text',
-                arguments={'file_uuid': file_uuid, "text": " Cloud","select_text":"Aspose.Cells"}
+                name='edit_text',
+                arguments={'operation': 'add_text_before_text', 'file_uuid': file_uuid, "text": "Cells","select_text":"Aspose."}
             )
 
             if result.is_error:
                 assert False
 
             result = await client.call_tool(
-                name='convert_number_to_text',
-                arguments={'file_uuid': file_uuid}
+                name='edit_text',
+                arguments={'operation': 'add_text_after_text', 'file_uuid': file_uuid, "text": " Cloud","select_text":"Aspose.Cells"}
             )
 
             if result.is_error:
                 assert False
 
             result = await client.call_tool(
-                name='convert_line_break_to_text',
-                arguments={'file_uuid': file_uuid,"target_text":"\t"}
+                name='edit_text',
+                arguments={'operation': 'convert_number_to_text', 'file_uuid': file_uuid}
+            )
+
+            if result.is_error:
+                assert False
+
+            result = await client.call_tool(
+                name='edit_text',
+                arguments={'operation': 'convert_line_break_to_text', 'file_uuid': file_uuid,"target_text":"\t"}
             )
 
             if result.is_error:

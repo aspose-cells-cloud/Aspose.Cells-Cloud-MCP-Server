@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aspose-cells-cloud-mcp"
-version = "26.9"
+version = "26.11.1"
 description = "MCP server for Aspose.Cells Cloud automation (FastMCP-based)"
 readme = "README.md"
 requires-python = ">=3.10,<3.14"
@@ -12,9 +12,19 @@ authors = [
   { name = "Aspose Cloud", email = "support@aspose.com" }
 ]
 license = { file = "LICENSE" }
+# Pinned exact runtime versions: this server is deployed as a pinned image, and
+# FastMCP and the Aspose SDK both change their public API between minor releases
+# (tool decorator/annotations, request classes). Bump deliberately and run the
+# test suite; do not float these.
 dependencies = [
-  "fastmcp",
-  "asposecellscloud",
+  "fastmcp==3.2.4",
+  "asposecellscloud==26.9",
+  # Used by core.storage for the default registry location when MCP_STATE_DIR
+  # is unset. It also arrives transitively via fastmcp, but core imports it
+  # directly, so it must be declared here. 4.12.4 is the newest release that
+  # still supports Python 3.10 (4.13+ requires >=3.11), which matches our
+  # requires-python floor; bump both together.
+  "platformdirs==4.12.4",
 ]
 
 keywords = [
@@ -52,10 +62,28 @@ py-modules = ["mcp_server"]
 [tool.setuptools.packages.find]
 include = ["core*"]
 
+# The browser client is package data inside core/web, not a loose scripts/
+# asset, so it ships in the wheel and /cells/mcp/client works for pip installs
+# as well as for the Docker images (which copy core/ wholesale).
+[tool.setuptools.package-data]
+"core.web" = ["*.html"]
+
 [project.scripts]
 aspose-cells-cloud-mcp = "mcp_server:run_server"
 
 [project.optional-dependencies]
+dev = [
+  "pytest",
+  "pytest-asyncio",
+  "pytest-cov",
+  "ruff",
+]
+
+# Same tools as the [dev] extra, declared as a PEP 735 dependency group so that
+# `uv run` installs them by default (uv ignores [project.optional-dependencies]
+# unless you pass --extra). Keep the two lists in sync: pip users install
+# ".[dev]", uv users just run `uv run …`.
+[dependency-groups]
 dev = [
   "pytest",
   "pytest-asyncio",
