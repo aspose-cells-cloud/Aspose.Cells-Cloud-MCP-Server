@@ -61,6 +61,8 @@ py-modules = ["mcp_server"]
 
 [tool.setuptools.packages.find]
 include = ["core*"]
+# Development-only suites; never ship them in the wheel.
+exclude = ["tests*"]
 
 # The browser client is package data inside core/web, not a loose scripts/
 # asset, so it ships in the wheel and /cells/mcp/client works for pip installs
